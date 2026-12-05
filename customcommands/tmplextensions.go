@@ -182,7 +182,7 @@ func tmplRunCC(ctx *templates.Context) any {
 			return "", nil
 		}
 
-		if ctx.IncreaseCheckCallCounterPremium("runcc", 1, 10) {
+		if ctx.IncreaseCheckCallCounterPremium("runcc", 1, 20) {
 			return "", templates.ErrTooManyCalls
 		}
 
