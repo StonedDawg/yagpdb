@@ -92,9 +92,8 @@ func runPremium(data *dcmd.Data) (any, error) {
 
 	return &discordgo.MessageSend{
 		Components: []discordgo.TopLevelComponent{discordgo.Container{
-			AccentColor: accent,
 			Components: []discordgo.TopLevelComponent{
-				discordgo.TextDisplay{Content: "## YAGPDB Premium\n" + description},
+				discordgo.TextDisplay{Content: "## stonedbot Premium\n"},
 				premiumActionsRow(premiumSlots > 0, discordStoreURL, patreonURL, perksURL, manageURL),
 			},
 		}},
