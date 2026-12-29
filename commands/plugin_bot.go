@@ -192,6 +192,10 @@ func YAGCommandMiddleware(inner dcmd.RunFunc) dcmd.RunFunc {
 				response.Data = &discordgo.InteractionResponseData{Flags: 64}
 			}
 			err := data.Session.CreateInteractionResponse(data.SlashCommandTriggerData.Interaction.ID, data.SlashCommandTriggerData.Interaction.Token, &response)
+			if discordgo.IsInteractionGone(err) {
+				yc.Logger(data).WithError(err).Warn("Interaction expired before it could be acknowledged")
+				return nil, nil
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -210,8 +214,13 @@ func YAGCommandMiddleware(inner dcmd.RunFunc) dcmd.RunFunc {
 		}
 
 		parseErr := dcmd.ParseCmdArgs(data)
-		// Stop here if it's autocomplete; we don't need to block it
+		// Stop here if it's autocomplete; it skips the running command lock and cooldown,
+		// but suggestions can leak server data so the other checks still apply
 		if data.TriggerType == dcmd.TriggerTypeSlashCommands && data.SlashCommandTriggerData.Interaction.Type == discordgo.InteractionApplicationCommandAutocomplete {
+			if !canExecute && (resp == nil || resp.Type != ReasonCooldown) {
+				yc.PostCommandExecuted(settings, data, []*discordgo.ApplicationCommandOptionChoice{}, nil)
+				return nil, nil
+			}
 			if parseErr != nil {
 				return nil, parseErr
 			}

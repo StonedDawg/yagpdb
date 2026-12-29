@@ -28,6 +28,7 @@ import (
 	"github.com/botlabs-gg/yagpdb/v2/bot/paginatedmessages"
 	"github.com/botlabs-gg/yagpdb/v2/commands"
 	"github.com/botlabs-gg/yagpdb/v2/common"
+	"github.com/botlabs-gg/yagpdb/v2/common/cplogs"
 	"github.com/botlabs-gg/yagpdb/v2/common/keylock"
 	"github.com/botlabs-gg/yagpdb/v2/common/multiratelimit"
 	prfx "github.com/botlabs-gg/yagpdb/v2/common/prefix"
@@ -154,7 +155,21 @@ var cmdEvalCommand = &commands.YAGCommand{
 			return "Something weird happened... Contact the support server.", nil
 		}
 
+		evalLog := logger.WithFields(logrus.Fields{
+			"guild":      data.GuildData.GS.ID,
+			"channel":    channel.ID,
+			"user_id":    data.Author.ID,
+			"code_bytes": len(code),
+		})
+		// Logged before execution so an eval that crashes the process is still on record.
+		evalLog.WithField("code", limitString(code, 4000)).Info("Executing eval")
+
+		started := time.Now()
 		out, err := ctx.Execute(code)
+		evalLog.WithFields(logrus.Fields{
+			"duration": time.Since(started),
+			"success":  err == nil,
+		}).Info("Finished eval")
 
 		if err != nil {
 			return formatCustomCommandRunErr(code, err), err
@@ -241,7 +256,10 @@ var cmdDiagnoseCCTriggers = &commands.YAGCommand{
 		}
 
 		// Use the raw input, not dcmd's interpretation of it (which may drop characters.)
-		input := data.TraditionalTriggerData.MessageStrippedPrefix
+		input := data.Args[0].Str()
+		if data.TraditionalTriggerData != nil {
+			input = data.TraditionalTriggerData.MessageStrippedPrefix
+		}
 
 		var triggered []*models.CustomCommand
 		for _, cmd := range cmds {
@@ -304,7 +322,7 @@ var cmdDiagnoseCCTriggers = &commands.YAGCommand{
 		}
 		return &discordgo.MessageSend{
 			Content: out.String(),
-			File:    &discordgo.File{Name: "output.txt", Reader: strings.NewReader(fileOut.String())},
+			File:    &discordgo.File{Name: "output.md", Reader: strings.NewReader(fileOut.String())},
 		}, nil
 	},
 }
@@ -324,7 +342,7 @@ var cmdListCommands = &commands.YAGCommand{
 	ArgSwitches: []*dcmd.ArgDef{
 		{Name: "file", Help: "Send responses in file"},
 		{Name: "color", Help: "Use syntax highlighting (Go)"},
-		{Name: "raw", Help: "Force raw output"},
+		{Name: "raw", Help: "Force raw output, sends the command list as a markdown table file"},
 		{Name: "page", Help: "Page of the command list to show", Type: dcmd.Int},
 	},
 	RunFunc: func(data *dcmd.Data) (any, error) {
@@ -355,10 +373,16 @@ var cmdListCommands = &commands.YAGCommand{
 				header = "No command by that id, trigger or name found, here is a list of them all:"
 			}
 
+			if data.Switches["raw"].Value != nil {
+				return ccListRaw(data, ccs, groupMap, header), nil
+			}
 			return paginatedCCList(data, ccs, groupMap, header), nil
 		}
 
 		if len(foundCCS) > 1 {
+			if data.Switches["raw"].Value != nil {
+				return ccListRaw(data, foundCCS, groupMap, "More than 1 matched command"), nil
+			}
 			return paginatedCCList(data, foundCCS, groupMap, "More than 1 matched command"), nil
 		}
 
@@ -542,6 +566,50 @@ func evalTriggerMessage(data *dcmd.Data) *discordgo.Message {
 	}
 }
 
+func ccListRaw(data *dcmd.Data, ccs []*models.CustomCommand, gMap map[int64]string, header string) any {
+	if data.Context().Value(paginatedmessages.CtxKeyNoPagination) != nil {
+		return header + "\n" + TableCommands(ccs, gMap)
+	}
+
+	return &discordgo.MessageSend{
+		Content: header,
+		Files: []*discordgo.File{{
+			Name:   "custom_commands.md",
+			Reader: strings.NewReader(TableCommands(ccs, gMap)),
+		}},
+	}
+}
+
+var tableCellReplacer = strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ")
+
+func TableCommands(ccs []*models.CustomCommand, gMap map[int64]string) string {
+	var out strings.Builder
+	out.WriteString("| ID | Trigger | Type | Name | Group | Disabled | On edit | Public |\n")
+	out.WriteString("|---:|---|---|---|---|---|---|---|\n")
+
+	for _, cc := range ccs {
+		trigger, onEdit := "", ""
+		switch cc.TriggerType {
+		case int(CommandTriggerReaction), int(CommandTriggerInterval), int(CommandTriggerNone):
+		default:
+			trigger = cc.TextTrigger
+			onEdit = strconv.FormatBool(cc.TriggerOnEdit)
+		}
+
+		fmt.Fprintf(&out, "| %d | %s | %s | %s | %s | %t | %s | %t |\n",
+			cc.LocalID,
+			tableCellReplacer.Replace(trigger),
+			CommandTriggerType(cc.TriggerType),
+			tableCellReplacer.Replace(cc.Name.String),
+			tableCellReplacer.Replace(gMap[cc.GroupID.Int64]),
+			cc.Disabled,
+			onEdit,
+			cc.Public)
+	}
+
+	return out.String()
+}
+
 func StringCommands(ccs []*models.CustomCommand, gMap map[int64]string) string {
 	var out strings.Builder
 
@@ -609,11 +677,23 @@ func CCActionExecLimit(guildID int64) int {
 	return CCActionExecLimitNormal
 }
 
+var (
+	panelLogKeyDisabledCommands      = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_disabled_commands", FormatString: "Disabled %d custom commands, because %s"})
+	panelLogKeyDisabledTriggerOnEdit = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_disabled_trigger_on_edit", FormatString: "Turned off trigger on edit for %d custom commands, because premium was removed from the server"})
+)
+
+func logDisabledCommands(guildID, count int64, reason string) {
+	if count > 0 {
+		cplogs.AddBotEntry(guildID, panelLogKeyDisabledCommands, cplogs.IntParam(count), cplogs.StringParam("premium was removed from the server and "+reason))
+	}
+}
+
 func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
-	_, err := models.CustomCommands(qm.Where("guild_id = ? AND length(regexp_replace(array_to_string(responses, ''), E'\\r', '', 'g')) > ?", GuildID, MaxCCResponsesLength)).UpdateAllG(context.Background(), models.M{"disabled": true})
+	n, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false AND length(regexp_replace(array_to_string(responses, ''), E'\\r', '', 'g')) > ?", GuildID, MaxCCResponsesLength)).UpdateAllG(context.Background(), models.M{"disabled": true})
 	if err != nil {
 		return errors.WrapIf(err, "Failed disabling long custom commands on premium removal")
 	}
+	logDisabledCommands(GuildID, n, fmt.Sprintf("their responses are longer than the free limit of %d characters", MaxCCResponsesLength))
 
 	commands, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false AND trigger_type = ?", GuildID, CommandTriggerRole), qm.OrderBy("local_id ASC	"), qm.Offset(MaxRoleTriggerCommands)).AllG(context.Background())
 	if err != nil {
@@ -624,6 +704,7 @@ func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
 		if err != nil {
 			return errors.WrapIf(err, "failed disabling role trigger custom commands on premium removal")
 		}
+		logDisabledCommands(GuildID, int64(len(commands)), fmt.Sprintf("only %d role trigger commands are allowed for free", MaxRoleTriggerCommands))
 	}
 
 	commands, err = models.CustomCommands(qm.Where("guild_id = ? AND disabled = false", GuildID), qm.OrderBy("local_id ASC"), qm.Offset(MaxCommands)).AllG(context.Background())
@@ -635,10 +716,14 @@ func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
 		if err != nil {
 			return errors.WrapIf(err, "failed disabling custom commands on premium removal")
 		}
+		logDisabledCommands(GuildID, int64(len(commands)), fmt.Sprintf("only %d custom commands are allowed for free", MaxCommands))
 	}
-	_, err = models.CustomCommands(qm.Where("guild_id = ?", GuildID)).UpdateAllG(context.Background(), models.M{"trigger_on_edit": false})
+	n, err = models.CustomCommands(qm.Where("guild_id = ? AND trigger_on_edit = true", GuildID)).UpdateAllG(context.Background(), models.M{"trigger_on_edit": false})
 	if err != nil {
 		return errors.WrapIf(err, "Failed disabling trigger on edits on premium removal")
+	}
+	if n > 0 {
+		cplogs.AddBotEntry(GuildID, panelLogKeyDisabledTriggerOnEdit, cplogs.IntParam(n))
 	}
 
 	slashCommands, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false AND trigger_type = ?", GuildID, CommandTriggerSlash), qm.OrderBy("local_id ASC"), qm.Offset(MaxSlashCommandCCs)).AllG(context.Background())
@@ -650,9 +735,10 @@ func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
 		if err != nil {
 			return errors.WrapIf(err, "Failed disabling slash command custom commands on premium removal")
 		}
+		logDisabledCommands(GuildID, int64(len(slashCommands)), fmt.Sprintf("only %d slash commands are allowed for free", MaxSlashCommandCCs))
 	}
 
-	_, err = models.CustomCommands(
+	n, err = models.CustomCommands(
 		qm.Where("guild_id = ? AND disabled = false AND trigger_type = ?", GuildID, CommandTriggerSlash),
 		qm.Where("jsonb_typeof(slash_command_options->'subcommands') = 'array'"),
 		qm.Where("jsonb_array_length(slash_command_options->'subcommands') > ?", MaxSlashCommandCCs),
@@ -660,6 +746,7 @@ func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
 	if err != nil {
 		return errors.WrapIf(err, "failed disabling slash command custom commands exceeding the free subcommand limit on premium removal")
 	}
+	logDisabledCommands(GuildID, n, fmt.Sprintf("they have more than the free limit of %d subcommands", MaxSlashCommandCCs))
 
 	for _, t := range []CommandTriggerType{CommandTriggerUserContextMenu, CommandTriggerMessageContextMenu} {
 		contextMenuCommands, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false AND trigger_type = ?", GuildID, t), qm.OrderBy("local_id ASC"), qm.Offset(MaxContextMenuCCs)).AllG(context.Background())
@@ -671,6 +758,7 @@ func (p *Plugin) OnRemovedPremiumGuild(GuildID int64) error {
 			if err != nil {
 				return errors.WrapIf(err, "failed disabling context menu custom commands on premium removal")
 			}
+			logDisabledCommands(GuildID, int64(len(contextMenuCommands)), fmt.Sprintf("only %d context menu commands of each type are allowed for free", MaxContextMenuCCs))
 		}
 	}
 
@@ -738,15 +826,18 @@ func ExecuteCustomCommand(cmd *models.CustomCommand, tmplCtx *templates.Context)
 		GuildID: cmd.GuildID,
 		CCID:    cmd.LocalID,
 	}
-	lockHandle := CCExecLock.Lock(lockKey, time.Minute, time.Minute*10)
+	if !slices.Contains(tmplCtx.RunningCCs, cmd.LocalID) {
+		lockHandle := CCExecLock.Lock(lockKey, time.Minute, time.Minute*10)
 
-	if lockHandle == -1 {
-		f.Warn("Exceeded max lock attempts for cc")
-		updatePostCommandRan(cmd, errors.New("Gave up trying to execute, already an existing instance executing"))
-		return nil
+		if lockHandle == -1 {
+			f.Warn("Exceeded max lock attempts for cc")
+			updatePostCommandRan(cmd, errors.New("Gave up trying to execute, already an existing instance executing"))
+			return nil
+		}
+
+		defer CCExecLock.Unlock(lockKey, lockHandle)
 	}
-
-	defer CCExecLock.Unlock(lockKey, lockHandle)
+	tmplCtx.RunningCCs = append(tmplCtx.RunningCCs, cmd.LocalID)
 
 	go analytics.RecordActiveUnit(cmd.GuildID, &Plugin{}, "executed_cc")
 

@@ -74,6 +74,8 @@ var (
 	panelLogKeyEnabledSharingCommand  = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_enabled_sharing_command", FormatString: "Enabled a sharable link for command: %d"})
 	panelLogKeyDisabledSharingCommand = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_disabled_sharing_command", FormatString: "Disabled a sharable link for command: %d"})
 	panelLogKeyImportedCommand        = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_imported_command", FormatString: "Imported command: %d from another server"})
+	panelLogKeyEnabledCommand         = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_enabled_command", FormatString: "Enabled custom command: %d"})
+	panelLogKeyDisabledCommand        = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_disabled_command", FormatString: "Disabled custom command: %d"})
 
 	panelLogKeyNewGroup     = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_new_group", FormatString: "Created a new custom command group: %s"})
 	panelLogKeyUpdatedGroup = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "customcommands_updated_group", FormatString: "Updated custom command group: %s"})
@@ -141,6 +143,8 @@ func (p *Plugin) InitWeb() {
 	subMux.Handle(pat.Post("/commands/new"), newCommandHandler)
 	subMux.Handle(pat.Post("/commands/:cmd/update"), web.ControllerPostHandler(handleUpdateCommand, getCmdHandler, CustomCommand{}))
 	subMux.Handle(pat.Post("/commands/:cmd/delete"), web.ControllerPostHandler(handleDeleteCommand, getHandler, nil))
+	subMux.Handle(pat.Post("/commands/:cmd/enable"), web.ControllerPostHandler(handleSetCommandEnabled(true), getHandler, nil))
+	subMux.Handle(pat.Post("/commands/:cmd/disable"), web.ControllerPostHandler(handleSetCommandEnabled(false), getHandler, nil))
 	subMux.Handle(pat.Post("/commands/:cmd/run_now"), web.ControllerPostHandler(handleRunCommandNow, getHandler, nil))
 	subMux.Handle(pat.Post("/commands/:cmd/update_and_run"), web.ControllerPostHandler(handleUpdateAndRunNow, getCmdHandler, CustomCommand{}))
 	subMux.Handle(pat.Post("/commands/import/:cmd"), PublicCommandMW(newCommandHandler))
@@ -251,15 +255,6 @@ func handleDeleteDatabaseEntry(w http.ResponseWriter, r *http.Request) (web.Temp
 	return templateData.AddAlerts(), nil
 }
 
-func getLangBuiltInFuncs() string {
-	var langBuiltins strings.Builder
-	for k := range yagtemplate.StandardFuncMap {
-		langBuiltins.WriteString(" " + k)
-	}
-
-	return langBuiltins.String()
-}
-
 func handleCommands(w http.ResponseWriter, r *http.Request) (web.TemplateData, error) {
 	ctx := r.Context()
 	activeGuild, templateData := web.GetBaseCPContextData(ctx)
@@ -269,15 +264,30 @@ func handleCommands(w http.ResponseWriter, r *http.Request) (web.TemplateData, e
 		groupID = v.(int64)
 	}
 
-	count, err := models.CustomCommands(qm.Where("guild_id = ?", activeGuild.ID)).CountG(ctx)
-	if err != nil {
+	templateData["HLJSBuiltins"] = " " + strings.Join(yagtemplate.AllFuncNames(), " ")
+	if err := updateTemplateWithCountData(ctx, activeGuild.ID, templateData); err != nil {
 		return templateData, err
 	}
 
-	templateData["HLJSBuiltins"] = getLangBuiltInFuncs()
-	updateTemplateWithCountData(int(count), templateData, ctx)
+	filter := parseCCListFilter(r)
+	setCCFilterTemplateData(templateData, filter, activeGuild.ID)
+	if filter.Active() {
+		commands, err := models.CustomCommands(filter.queryMods(activeGuild.ID)...).AllG(ctx)
+		if err != nil {
+			return templateData, err
+		}
+		templateData["CustomCommands"] = commands
+		groupID = 0
+	}
 
 	return serveGroupSelected(r, templateData, groupID, activeGuild.ID)
+}
+
+func setCCFilterTemplateData(templateData web.TemplateData, filter ccListFilter, guildID int64) {
+	basePath := fmt.Sprintf("/manage/%d/customcommands/", guildID)
+	templateData["CCFilter"] = filter
+	templateData["CCFilterChips"] = filter.Chips(basePath)
+	templateData["CCFilterTypeColumns"] = ccFilterTypeColumns(filter)
 }
 
 func handleGetCommand(w http.ResponseWriter, r *http.Request) (web.TemplateData, error) {
@@ -352,12 +362,10 @@ func handleGetCommandsGroup(w http.ResponseWriter, r *http.Request) (web.Templat
 	activeGuild, templateData := web.GetBaseCPContextData(ctx)
 	groupID, _ := strconv.ParseInt(pat.Param(r, "group"), 10, 64)
 
-	count, err := models.CustomCommands(qm.Where("guild_id = ?", activeGuild.ID)).CountG(ctx)
-	if err != nil {
+	if err := updateTemplateWithCountData(ctx, activeGuild.ID, templateData); err != nil {
 		return templateData, err
 	}
-
-	updateTemplateWithCountData(int(count), templateData, ctx)
+	setCCFilterTemplateData(templateData, ccListFilter{}, activeGuild.ID)
 
 	return serveGroupSelected(r, templateData, groupID, activeGuild.ID)
 }
@@ -432,6 +440,12 @@ func serveGroupSelected(r *http.Request, templateData web.TemplateData, groupID 
 
 	templateData["CommandGroups"] = commandsGroups
 
+	groupNames := make(map[int64]string, len(commandsGroups))
+	for _, g := range commandsGroups {
+		groupNames[g.ID] = g.Name
+	}
+	templateData["CCGroupNames"] = groupNames
+
 	return templateData, nil
 }
 
@@ -462,6 +476,15 @@ func handleNewCommand(w http.ResponseWriter, r *http.Request) (web.TemplateData,
 
 	if int(currentCount) >= MaxCommandsForContext(ctx) {
 		return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Max %d custom commands allowed (or %d for premium servers)", MaxCommands, MaxCommandsPremium))), nil
+	}
+
+	totalCount, err := models.CustomCommands(qm.Where("guild_id = ?", activeGuild.ID)).CountG(ctx)
+	if err != nil {
+		return templateData, err
+	}
+
+	if int(totalCount) >= MaxCommandsTotal {
+		return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Max %d custom commands allowed in total, including disabled ones, delete some to create new ones", MaxCommandsTotal))), nil
 	}
 
 	defaultResponse := fmt.Sprintf("Response generated by Custom Command {{.CCID}}. This response can be edited using [the bot's control panel.](<%s/manage/{{.Guild.ID}}/customcommands/commands/{{.CCID}}>)", web.BaseURL())
@@ -735,6 +758,79 @@ func handleDeleteCommand(w http.ResponseWriter, r *http.Request) (web.TemplateDa
 	featureflags.MarkGuildDirty(activeGuild.ID)
 	EvictCustomCommandCache(activeGuild.ID)
 	return templateData, err
+}
+
+// handleSetCommandEnabled backs the switch on the command list. Enabling applies the same limits as
+// saving the command from its edit page.
+func handleSetCommandEnabled(enable bool) web.ControllerHandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) (web.TemplateData, error) {
+		ctx := r.Context()
+		activeGuild, templateData := web.GetBaseCPContextData(ctx)
+
+		cmdID, err := strconv.ParseInt(pat.Param(r, "cmd"), 10, 64)
+		if err != nil {
+			return templateData, err
+		}
+
+		cmd, err := models.CustomCommands(qm.Where("guild_id = ? AND local_id = ?", activeGuild.ID, cmdID)).OneG(ctx)
+		if err == sql.ErrNoRows {
+			return templateData.AddAlerts(web.ErrorAlert("Custom command not found")), nil
+		}
+		if err != nil {
+			return templateData, err
+		}
+
+		if cmd.GroupID.Valid {
+			templateData["CurrentGroupID"] = cmd.GroupID.Int64
+		}
+
+		if cmd.Disabled == !enable {
+			return templateData, nil
+		}
+
+		if enable {
+			enabledCount, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false", activeGuild.ID)).CountG(ctx)
+			if err != nil {
+				return templateData, err
+			}
+			if int(enabledCount) >= MaxCommandsForContext(ctx) {
+				return templateData, web.NewPublicError(fmt.Sprintf("Max %d enabled custom commands allowed (or %d for premium servers)", MaxCommands, MaxCommandsPremium))
+			}
+
+			if !validateCCResponseLength(cmd.Responses, activeGuild.ID) {
+				return templateData.AddAlerts(web.ErrorAlert("Max combined command size can be 10k for free servers, and 20k for premium servers")), nil
+			}
+
+			cmd.Disabled = false
+			if msg := applicationCommandConflict(cmd); msg != "" {
+				return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Custom command #%d can't be enabled: %s", cmd.LocalID, msg))), nil
+			}
+		}
+
+		cmd.Disabled = !enable
+		if _, err = cmd.UpdateG(ctx, boil.Whitelist("disabled")); err != nil {
+			return templateData, err
+		}
+
+		// a disabled timed command's pending run is dropped without rescheduling, so enabling has to schedule it again
+		if enable {
+			err = UpdateCommandNextRunTime(cmd, false, true)
+		} else {
+			err = DelNextRunEvent(cmd.GuildID, cmd.LocalID)
+		}
+		if err != nil {
+			web.CtxLogger(ctx).WithError(err).WithField("guild", cmd.GuildID).Error("failed updating next custom command run time")
+		}
+
+		logKey := panelLogKeyDisabledCommand
+		if enable {
+			logKey = panelLogKeyEnabledCommand
+		}
+		go cplogs.RetryAddEntry(web.NewLogEntryFromContext(ctx, logKey, &cplogs.Param{Type: cplogs.ParamTypeInt, Value: cmd.LocalID}))
+
+		EvictCustomCommandCache(activeGuild.ID)
+		return templateData, nil
+	}
 }
 
 const RunCmdCooldownSeconds = 5
@@ -1093,9 +1189,21 @@ func (p *Plugin) LoadServerHomeWidget(w http.ResponseWriter, r *http.Request) (w
 	return templateData, err
 }
 
-func updateTemplateWithCountData(count int, templateData web.TemplateData, ctx context.Context) {
+func updateTemplateWithCountData(ctx context.Context, guildID int64, templateData web.TemplateData) error {
+	count, err := models.CustomCommands(qm.Where("guild_id = ? AND disabled = false", guildID)).CountG(ctx)
+	if err != nil {
+		return err
+	}
+
+	totalCount, err := models.CustomCommands(qm.Where("guild_id = ?", guildID)).CountG(ctx)
+	if err != nil {
+		return err
+	}
+
 	maxCommands := MaxCommandsForContext(ctx)
 	templateData["CCCount"] = count
+	templateData["CCTotalCount"] = totalCount
+	templateData["CCTotalLimit"] = MaxCommandsTotal
 	templateData["CCLimit"] = maxCommands
 	templateData["FreeLimit"] = MaxCommands
 	templateData["PremiumLimit"] = MaxCommandsPremium
@@ -1105,6 +1213,7 @@ func updateTemplateWithCountData(count int, templateData web.TemplateData, ctx c
 		additionalMessage = fmt.Sprintf("(You may increase the limit upto %d with premium)", MaxCommandsPremium)
 	}
 	templateData["AdditionalMessage"] = additionalMessage
+	return nil
 }
 
 func PublicCommandMW(inner http.Handler) http.Handler {

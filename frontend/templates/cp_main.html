@@ -162,8 +162,17 @@ $(function(){
     $.getJSON("https://srhpyqt94yxb.statuspage.io/api/v2/incidents/unresolved.json", function(data) {
         if (data.incidents) {
             data.incidents.forEach(function(incident) {
-                const incidentLink = `<a href="${incident.shortlink}" target="_blank">${incident.name}</a>`
-                addAlertHTML("warning", `Discord's ${incident.status} an incident: ${incidentLink}. Functionality may be limited.`);
+                // third party content, built as text rather than HTML
+                const link = $("<a/>").attr({ target: "_blank", rel: "noopener" }).text(incident.name);
+                if (/^https:\/\//.test(incident.shortlink)) link.attr("href", incident.shortlink);
+                const body = $("<span/>").append(
+                    document.createTextNode("Discord's " + incident.status + " an incident: "),
+                    link,
+                    document.createTextNode(". Functionality may be limited.")
+                );
+                $("<div/>").addClass("row").append(
+                    $("<div/>").addClass("col-lg-12").append($("<div/>").addClass("alert alert-warning").append(body))
+                ).appendTo("#alerts");
             })
         }
     });
@@ -249,8 +258,8 @@ For example, to mention a user, you would do <code><@{{"{{"}}.User.ID{{"}}"}}></
 <link rel="stylesheet" href="/static/vendorr/codemirror/theme/ayu-mirage.css">
 <script src="/static/vendorr/codemirror/lib/codemirror.js"></script>
 <script src="/static/vendorr/codemirror/addon/display/placeholder.js"></script>
-<script src="/static/vendorr/codemirror/mode/go/go.js"></script>
-<script src="/static/js/yagFuncs.js"></script>
+<script src="/static/js/codemirror_yagtemplate.js?{{.StartedAtUnix}}"></script>
+<script>var yagFuncs = {{templateFuncSet}};</script>
 <script src="/static/js/codemirror_setup.js?{{.StartedAtUnix}}"></script>
 <style>
     .CodeMirror {

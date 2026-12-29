@@ -2,7 +2,7 @@ package streaming
 
 import (
 	"fmt"
-	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +19,7 @@ import (
 	"github.com/botlabs-gg/yagpdb/v2/common/templates"
 	"github.com/botlabs-gg/yagpdb/v2/lib/discordgo"
 	"github.com/botlabs-gg/yagpdb/v2/lib/dstate"
+	"github.com/karlseguin/ccache"
 	"github.com/mediocregopher/radix/v3"
 )
 
@@ -26,11 +27,15 @@ func KeyCurrentlyStreaming(gID int64) string { return "currently_streaming:" + d
 
 var _ bot.BotInitHandler = (*Plugin)(nil)
 
+var regexCache *ccache.Cache
+
 func (p *Plugin) BotInit() {
+	regexCache = common.NewUserRegexCache()
 	eventsystem.AddHandlerAsyncLastLegacy(p, bot.LimitedConcurrentEventHandler(HandleGuildCreate, 10, time.Millisecond*200), eventsystem.EventGuildCreate)
 	eventsystem.AddHandlerAsyncLast(p, HandlePresenceUpdate, eventsystem.EventPresenceUpdate)
 	eventsystem.AddHandlerAsyncLast(p, HandleGuildMemberUpdate, eventsystem.EventGuildMemberUpdate)
 	pubsub.AddHandler("update_streaming", HandleUpdateStreaming, nil)
+	pubsub.AddHandler(templateTestEvent, handleTemplateTest, TemplateTest{})
 }
 
 // YAGPDB event
@@ -366,9 +371,7 @@ func (config *Config) MeetsRequirements(roles []int64, activityState, activityDe
 
 	if strings.TrimSpace(config.GameRegex) != "" {
 		gameName := activityState
-		compiledRegex, err := regexp.Compile(strings.TrimSpace(config.GameRegex))
-		if err == nil {
-			// It should be verified before this that its valid
+		if compiledRegex := common.FetchUserRegex(regexCache, strings.TrimSpace(config.GameRegex), common.MaxTriggerRegexProgramSize); compiledRegex != nil {
 			if !compiledRegex.MatchString(gameName) {
 				return false
 			}
@@ -377,9 +380,7 @@ func (config *Config) MeetsRequirements(roles []int64, activityState, activityDe
 
 	if strings.TrimSpace(config.TitleRegex) != "" {
 		streamTitle := activityDetails
-		compiledRegex, err := regexp.Compile(strings.TrimSpace(config.TitleRegex))
-		if err == nil {
-			// It should be verified before this that its valid
+		if compiledRegex := common.FetchUserRegex(regexCache, strings.TrimSpace(config.TitleRegex), common.MaxTriggerRegexProgramSize); compiledRegex != nil {
 			if !compiledRegex.MatchString(streamTitle) {
 				return false
 			}
@@ -411,6 +412,12 @@ func RemoveStreaming(client radix.Client, config *Config, guildID int64, memberI
 }
 
 func SendStreamingAnnouncement(config *Config, guild *dstate.GuildSet, ms *dstate.MemberState, url string, gameName string, streamTitle string, streamPlatform string) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.WithField("stack", string(debug.Stack())).Errorf("recovered panic: %v", r)
+		}
+	}()
+
 	// Only send one announcment every 1 hour
 	var resp string
 	key := fmt.Sprintf("streaming_announcement_sent:%d:%d", guild.ID, ms.User.ID)
@@ -437,8 +444,11 @@ func SendStreamingAnnouncement(config *Config, guild *dstate.GuildSet, ms *dstat
 
 	// unknown channel, disable announcements
 	if !foundChannel {
-		config.AnnounceChannel = 0
-		config.Save(guild.ID)
+		// config is shared through the cache, so the change is saved from a copy and the cached one dropped
+		updated := *config
+		updated.AnnounceChannel = 0
+		updated.Save(guild.ID)
+		cachedConfig.Delete(guild.ID)
 
 		logger.WithField("guild", guild.ID).WithField("channel", config.AnnounceChannel).Warn("Channel not found in state, not sending streaming announcement")
 		return
@@ -446,6 +456,11 @@ func SendStreamingAnnouncement(config *Config, guild *dstate.GuildSet, ms *dstat
 
 	go analytics.RecordActiveUnit(guild.ID, &Plugin{}, "sent_streaming_announcement")
 
+	postAnnouncement(guild, channel, ms, config.AnnounceMessage, url, gameName, streamTitle, streamPlatform)
+}
+
+// postAnnouncement runs the announcement template and posts it in channel, returning why it failed to run or send
+func postAnnouncement(guild *dstate.GuildSet, channel *dstate.ChannelState, ms *dstate.MemberState, source, url, gameName, streamTitle, streamPlatform string) error {
 	ctx := templates.NewContext(guild, channel, ms)
 	ctx.Data["URL"] = url
 	ctx.Data["url"] = url
@@ -453,22 +468,61 @@ func SendStreamingAnnouncement(config *Config, guild *dstate.GuildSet, ms *dstat
 	ctx.Data["StreamTitle"] = streamTitle
 	ctx.Data["StreamPlatform"] = streamPlatform
 
-	out, err := ctx.Execute(config.AnnounceMessage)
+	out, err := ctx.Execute(source)
 	if err != nil {
 		logger.WithError(err).WithField("guild", guild.ID).Warn("Failed executing template")
-		return
+		return err
 	}
 
-	m, err := common.BotSession.ChannelMessageSendComplex(config.AnnounceChannel, ctx.MessageSend(out))
+	m, err := common.BotSession.ChannelMessageSendComplex(channel.ID, ctx.MessageSend(out))
 	if err != nil {
-		return
+		return err
 	}
 	if ctx.CurrentFrame.DelResponse {
-		templates.MaybeScheduledDeleteMessage(guild.ID, config.AnnounceChannel, m.ID, ctx.CurrentFrame.DelResponseDelay, "")
+		templates.MaybeScheduledDeleteMessage(guild.ID, channel.ID, m.ID, ctx.CurrentFrame.DelResponseDelay, "")
 	}
 
 	if ctx.CurrentFrame.PublishResponse {
-		common.BotSession.ChannelMessageCrosspost(config.AnnounceChannel, m.ID)
+		common.BotSession.ChannelMessageCrosspost(channel.ID, m.ID)
+	}
+	return nil
+}
+
+const templateTestEvent = "streaming_template_test"
+
+// TemplateTest runs the announcement from the control panel with the member who asked for it as the streamer
+type TemplateTest struct {
+	Source    string `json:"source"`
+	ChannelID int64  `json:"channel_id"`
+	UserID    int64  `json:"user_id"`
+}
+
+func handleTemplateTest(evt *pubsub.Event) {
+	test := evt.Data.(*TemplateTest)
+
+	gs := bot.State.GetGuild(evt.TargetGuildInt)
+	if gs == nil {
+		return
+	}
+
+	channel := gs.GetChannel(test.ChannelID)
+	if channel == nil {
+		return
+	}
+
+	ms, err := bot.GetMember(gs.ID, test.UserID)
+	if err != nil {
+		logger.WithError(err).WithField("guild", gs.ID).Warn("Failed fetching member for a streaming announcement test")
+		return
+	}
+
+	url, game, title, platform := "https://twitch.tv/yagpdb", "Just Chatting", "Testing the stream announcement", "Twitch"
+	if ms.Presence != nil && ms.Presence.Game != nil && ms.Presence.Game.Type == 1 && ms.Presence.Game.URL != "" {
+		url, game, title, platform = ms.Presence.Game.URL, ms.Presence.Game.State, ms.Presence.Game.Details, ms.Presence.Game.Name
+	}
+
+	if execErr := postAnnouncement(gs, channel, ms, test.Source, url, game, title, platform); execErr != nil {
+		templates.SendTestFailure(channel.ID, "streaming announcement", execErr)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/botlabs-gg/yagpdb/v2/analytics"
@@ -29,7 +30,7 @@ func (p *Plugin) BotInit() {
 
 	commands.MessageFilterFuncs = append(commands.MessageFilterFuncs, p.checkMessage)
 
-	eventsystem.AddHandlerAsyncLastLegacy(p, p.handleGuildMemberUpdate, eventsystem.EventGuildMemberUpdate)
+	eventsystem.AddHandlerFirstLegacy(p, p.handleGuildMemberUpdate, eventsystem.EventGuildMemberUpdate)
 	eventsystem.AddHandlerAsyncLastLegacy(p, p.handleMsgUpdate, eventsystem.EventMessageUpdate)
 	eventsystem.AddHandlerAsyncLastLegacy(p, p.handleGuildMemberJoin, eventsystem.EventGuildMemberAdd)
 	eventsystem.AddHandlerAsyncLastLegacy(p, p.handleAutomodExecution, eventsystem.EventAutoModerationActionExecution)
@@ -62,19 +63,20 @@ func (p *Plugin) checkMessage(evt *eventsystem.EventData, msg *discordgo.Message
 
 	ms := dstate.MemberStateFromMember(msg.Member)
 
-	return !p.CheckTriggers(nil, evt.GS, ms, msg, cs, func(trig *ParsedPart) (activated bool, err error) {
+	return !p.CheckTriggers(nil, evt.GS, ms, msg, cs, func(trig *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error) {
 		cast, ok := trig.Part.(MessageTrigger)
 		if !ok {
 			return
 		}
 
-		return cast.CheckMessage(&TriggerContext{GS: evt.GS, MS: ms, Data: trig.ParsedSettings}, cs, msg)
+		return cast.CheckMessage(triggerCtx, cs, msg)
 	})
 }
 
 func (p *Plugin) checkViolationTriggers(ctxData *TriggeredRuleData, violationName string) {
 	// reset context data
 	ctxData.ActivatedTriggers = nil
+	ctxData.TriggerDetails = nil
 	ctxData.CurrentRule = nil
 	ctxData.TriggeredRules = nil
 
@@ -192,19 +194,22 @@ func (p *Plugin) checkViolationTriggers(ctxData *TriggeredRuleData, violationNam
 	}
 }
 
+// handleGuildMemberUpdate runs before state is updated so it can tell whether the nickname changed. Member updates also
+// come from role changes, including the ones automod makes itself, and checking those again could loop forever.
 func (p *Plugin) handleGuildMemberUpdate(evt *eventsystem.EventData) {
 	evtData := evt.GuildMemberUpdate()
 	member := evtData.Member
+	if member.Nick == "" {
+		return
+	}
 	if member.CommunicationDisabledUntil != nil && member.CommunicationDisabledUntil.After(time.Now()) {
 		return
 	}
-
-	ms := dstate.MemberStateFromMember(evtData.Member)
-	if ms.Member.Nick == "" {
+	if previous := bot.State.GetMember(member.GuildID, member.User.ID); previous != nil && previous.Member != nil && previous.Member.Nick == member.Nick {
 		return
 	}
 
-	p.checkNickname(ms)
+	go p.checkNickname(dstate.MemberStateFromMember(member))
 }
 
 func (p *Plugin) handleGuildMemberJoin(evt *eventsystem.EventData) {
@@ -222,13 +227,13 @@ func (p *Plugin) checkNickname(ms *dstate.MemberState) {
 		return
 	}
 
-	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart) (activated bool, err error) {
+	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error) {
 		cast, ok := trig.Part.(NicknameListener)
 		if !ok {
 			return false, nil
 		}
 
-		return cast.CheckNickname(&TriggerContext{GS: gs, MS: ms, Data: trig.ParsedSettings})
+		return cast.CheckNickname(triggerCtx)
 	})
 }
 
@@ -238,13 +243,13 @@ func (p *Plugin) checkGlobalname(ms *dstate.MemberState) {
 		return
 	}
 
-	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart) (activated bool, err error) {
+	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error) {
 		cast, ok := trig.Part.(GlobalnameListener)
 		if !ok {
 			return false, nil
 		}
 
-		return cast.CheckGlobalname(&TriggerContext{GS: gs, MS: ms, Data: trig.ParsedSettings})
+		return cast.CheckGlobalname(triggerCtx)
 	})
 }
 
@@ -254,13 +259,13 @@ func (p *Plugin) checkJoin(ms *dstate.MemberState) {
 		return
 	}
 
-	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart) (activated bool, err error) {
+	p.CheckTriggers(nil, gs, ms, nil, nil, func(trig *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error) {
 		cast, ok := trig.Part.(JoinListener)
 		if !ok {
 			return false, nil
 		}
 
-		return cast.CheckJoin(&TriggerContext{GS: gs, MS: ms, Data: trig.ParsedSettings})
+		return cast.CheckJoin(triggerCtx)
 	})
 }
 
@@ -291,21 +296,17 @@ func (p *Plugin) handleAutomodExecution(evt *eventsystem.EventData) {
 
 	message, _ := common.BotSession.ChannelMessage(eventData.ChannelID, eventData.MessageID)
 
-	p.CheckTriggers(nil, evt.GS, ms, message, cs, func(trig *ParsedPart) (activated bool, err error) {
+	p.CheckTriggers(nil, evt.GS, ms, message, cs, func(trig *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error) {
 		cast, ok := trig.Part.(AutomodListener)
 		if !ok {
 			return false, nil
 		}
 
-		return cast.CheckRuleID(&TriggerContext{
-			GS:   evt.GS,
-			MS:   ms,
-			Data: trig.ParsedSettings,
-		}, eventData.RuleID)
+		return cast.CheckRuleID(triggerCtx, eventData.RuleID)
 	})
 }
 
-func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, ms *dstate.MemberState, msg *discordgo.Message, cs *dstate.ChannelState, checkF func(trp *ParsedPart) (activated bool, err error)) bool {
+func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, ms *dstate.MemberState, msg *discordgo.Message, cs *dstate.ChannelState, checkF func(trp *ParsedPart, triggerCtx *TriggerContext) (activated bool, err error)) bool {
 
 	if rulesets == nil {
 		var err error
@@ -321,6 +322,7 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 	}
 
 	activatededRules := false
+	roleEffectsApplied := new(atomic.Int32)
 
 	for _, rs := range rulesets {
 		if !rs.RSModel.Enabled {
@@ -335,6 +337,8 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 			Ruleset: rs,
 
 			Message: msg,
+
+			RoleEffectsApplied: roleEffectsApplied,
 		}
 
 		// check if we match all conditions, starting with the ruleset conditions
@@ -345,6 +349,7 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 		// Check for triggered rules in this ruleset
 		var triggeredRules []*ParsedRule
 		var activatedTriggers []*ParsedPart
+		var triggerDetails map[int64]string
 
 	OUTER:
 		for _, rule := range rs.Rules {
@@ -358,7 +363,8 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 
 			for _, trig := range rule.Triggers {
 
-				activated, err := checkF(trig)
+				triggerCtx := &TriggerContext{GS: gs, MS: ms, Data: trig.ParsedSettings}
+				activated, err := checkF(trig, triggerCtx)
 				if err != nil {
 					logger.WithError(err).WithField("part_id", trig.RuleModel.ID).Error("failed checking trigger")
 					continue
@@ -367,6 +373,12 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 				if activated {
 					triggeredRules = append(triggeredRules, rule)
 					activatedTriggers = append(activatedTriggers, trig)
+					if triggerCtx.Detail != "" {
+						if triggerDetails == nil {
+							triggerDetails = make(map[int64]string)
+						}
+						triggerDetails[rule.Model.ID] = triggerCtx.Detail
+					}
 					break
 				}
 
@@ -381,6 +393,7 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 
 		ctxData.TriggeredRules = triggeredRules
 		ctxData.ActivatedTriggers = activatedTriggers
+		ctxData.TriggerDetails = triggerDetails
 
 		if ctxData.Message != nil {
 			ctxData.StrippedMessageContent = PrepareMessageForWordCheck(ctxData.Message.Content)
@@ -396,6 +409,13 @@ func (p *Plugin) CheckTriggers(rulesets []*ParsedRuleset, gs *dstate.GuildSet, m
 }
 
 func (p *Plugin) RulesetRulesTriggered(ctxData *TriggeredRuleData, checkedConditions bool) {
+	// this runs in its own goroutine, where a panic would take down the whole process
+	defer func() {
+		if r := recover(); r != nil {
+			logger.WithField("guild", ctxData.GS.ID).Errorf("recovered from panic handling triggered automod rules\n%v\n%s", r, debug.Stack())
+		}
+	}()
+
 	ruleset := ctxData.Ruleset
 
 	if checkedConditions {
@@ -452,18 +472,19 @@ func (p *Plugin) RulesetRulesTriggeredCondsPassed(ruleset *ParsedRuleset, trigge
 
 	go analytics.RecordActiveUnit(ruleset.RSModel.GuildID, p, "rule_triggered")
 
-	totalRoleEffects := 0
-	maxRoleEffects := GuildMaxRoleEffects(ruleset.RSModel.GuildID)
+	if ctxData.RoleEffectsApplied == nil {
+		ctxData.RoleEffectsApplied = new(atomic.Int32)
+	}
+	maxRoleEffects := int32(GuildMaxRoleEffects(ruleset.RSModel.GuildID))
+	droppedRoleEffects := 0
 	// apply the effects
 	for i, rule := range triggeredRules {
 		ctxData.CurrentRule = rule
 
 		for _, effect := range rule.Effects {
-			if effect.Part.(Effect).IsRoleEffect() {
-				if totalRoleEffects >= maxRoleEffects {
-					continue
-				}
-				totalRoleEffects++
+			if effect.Part.(Effect).IsRoleEffect() && ctxData.RoleEffectsApplied.Add(1) > maxRoleEffects {
+				droppedRoleEffects++
+				continue
 			}
 
 			go func(fx *ParsedPart, ctx *TriggeredRuleData) {
@@ -523,6 +544,10 @@ func (p *Plugin) RulesetRulesTriggeredCondsPassed(ruleset *ParsedRuleset, trigge
 			UserName:      ctxData.MS.User.String(),
 			Extradata:     serializedExtraData,
 		}
+	}
+
+	if droppedRoleEffects > 0 {
+		logger.WithField("guild", ruleset.RSModel.GuildID).WithField("ruleset", ruleset.RSModel.Name).Infof("skipped %d role effects, the limit of %d per event was reached", droppedRoleEffects, maxRoleEffects)
 	}
 
 	tx, err := common.PQ.BeginTx(context.Background(), nil)
@@ -587,22 +612,40 @@ func (p *Plugin) FetchGuildRulesets(guildID int64) ([]*ParsedRuleset, error) {
 	return cast, nil
 }
 
-func FetchGuildLists(guildID int64) ([]*models.AutomodList, error) {
+type guildLists struct {
+	lists    []*models.AutomodList
+	wordSets map[int64]wordSet
+}
+
+func fetchCachedGuildLists(guildID int64) (*guildLists, error) {
 	v, err := cachedLists.GetCustomFetch(guildID, func(key any) (any, error) {
 		lists, err := models.AutomodLists(qm.Where("guild_id = ?", guildID)).AllG(context.Background())
 		if err != nil {
 			return nil, err
 		}
 
-		return []*models.AutomodList(lists), nil
+		wordSets := make(map[int64]wordSet, len(lists))
+		for _, l := range lists {
+			wordSets[l.ID] = newWordSet(l.Content)
+		}
+
+		return &guildLists{lists: lists, wordSets: wordSets}, nil
 	})
 
 	if err != nil {
 		return nil, err
 	}
 
-	cast := v.([]*models.AutomodList)
-	return cast, nil
+	return v.(*guildLists), nil
+}
+
+func FetchGuildLists(guildID int64) ([]*models.AutomodList, error) {
+	cached, err := fetchCachedGuildLists(guildID)
+	if err != nil {
+		return nil, err
+	}
+
+	return cached.lists, nil
 }
 
 var ErrListNotFound = errors.New("list not found")
@@ -620,6 +663,20 @@ func FindFetchGuildList(guildID int64, listID int64) (*models.AutomodList, error
 	}
 
 	return nil, ErrListNotFound
+}
+
+func FindFetchGuildWordSet(guildID int64, listID int64) (wordSet, error) {
+	cached, err := fetchCachedGuildLists(guildID)
+	if err != nil {
+		return nil, err
+	}
+
+	set, ok := cached.wordSets[listID]
+	if !ok {
+		return nil, ErrListNotFound
+	}
+
+	return set, nil
 }
 
 func handleResetChannelRatelimit(evt *schEventsModels.ScheduledEvent, data any) (retry bool, err error) {

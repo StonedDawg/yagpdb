@@ -119,7 +119,7 @@ type Message struct {
 	Attachments []*MessageAttachment `json:"attachments"`
 
 	// A list of components attached to the message.
-	Components []TopLevelComponent `json:"-"`
+	Components []TopLevelComponent `json:"components"`
 
 	// A list of embeds present in the message. Multiple
 	// embeds can currently only be sent by webhooks.
@@ -243,14 +243,29 @@ func (e *MessageEmbed) appendTexts(dst []string) []string {
 func appendComponentTexts(dst []string, c MessageComponent) []string {
 	switch t := c.(type) {
 	case *Container:
+		if t == nil {
+			return dst
+		}
 		return appendComponentTexts(dst, *t)
 	case *Section:
+		if t == nil {
+			return dst
+		}
 		return appendComponentTexts(dst, *t)
 	case *ActionsRow:
+		if t == nil {
+			return dst
+		}
 		return appendComponentTexts(dst, *t)
 	case *TextDisplay:
+		if t == nil {
+			return dst
+		}
 		return appendComponentTexts(dst, *t)
 	case *Button:
+		if t == nil {
+			return dst
+		}
 		return appendComponentTexts(dst, *t)
 	case Container:
 		for _, child := range t.Components {

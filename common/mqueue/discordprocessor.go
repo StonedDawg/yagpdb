@@ -2,6 +2,7 @@ package mqueue
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"emperror.dev/errors"
@@ -28,6 +29,11 @@ func (d *DiscordProcessor) ProcessItem(resp chan *workResult, wi *workItem) {
 
 	queueLogger := logger.WithField("mq_id", wi.Elem.ID)
 
+	if channelInOtherGuild(wi.Elem) {
+		queueLogger.WithField("guild_id", wi.Elem.GuildID).WithField("channel_id", wi.Elem.ChannelID).Warn("dropping mqueue message to channel outside its guild")
+		return
+	}
+
 	var err error
 	if wi.Elem.UseWebhook {
 		err = trySendWebhook(queueLogger, wi.Elem)
@@ -50,8 +56,8 @@ func (d *DiscordProcessor) ProcessItem(resp chan *workResult, wi *workItem) {
 	} else {
 		if onGuild, err := common.BotIsOnGuild(wi.Elem.GuildID); !onGuild && err == nil {
 			if source, ok := sources[wi.Elem.Source]; ok {
-				logger.WithError(err).Warnf("disabling feed item %s from %s to nonexistant guild", wi.Elem.SourceItemID, wi.Elem.Source)
-				source.DisableFeed(wi.Elem, err)
+				logger.Warnf("disabling feed item %s from %s to nonexistant guild", wi.Elem.SourceItemID, wi.Elem.Source)
+				source.DisableFeed(wi.Elem, ErrBotNotInGuild)
 			}
 
 			return
@@ -68,6 +74,35 @@ func (d *DiscordProcessor) ProcessItem(resp chan *workResult, wi *workItem) {
 	queueLogger.Warn("Non-discord related error when sending message, retrying. ", err)
 	time.Sleep(time.Second)
 
+}
+
+var ErrBotNotInGuild = errors.New("bot is not in the server")
+
+// DisableReason explains to server admins why a feed was disabled after sending to it failed
+func DisableReason(err error) string {
+	if errors.Is(err, ErrBotNotInGuild) {
+		return "the bot is no longer in the server"
+	}
+
+	code, _ := common.DiscordError(err)
+	switch code {
+	case discordgo.ErrCodeUnknownChannel:
+		return "the channel was deleted"
+	case discordgo.ErrCodeMissingAccess:
+		return "the bot can't view the channel"
+	case discordgo.ErrCodeMissingPermissions:
+		return "the bot is missing permissions to send messages in the channel"
+	case discordgo.ErrCodeCannotSendMessagesInVoiceChannel:
+		return "the channel is a voice channel"
+	case discordgo.ErrCodeUnknownWebhook:
+		return "the webhook used to post in the channel was deleted"
+	case 30007:
+		return "the channel has reached the maximum number of webhooks"
+	case 220001:
+		return "the channel is a forum channel"
+	}
+
+	return "sending a message to the channel failed"
 }
 
 var disableOnError = []int{
@@ -90,6 +125,18 @@ func maybeDisableFeed(source PluginWithSourceDisabler, elem *QueuedElement, err 
 	source.DisableFeed(elem, err)
 }
 
+// channelInOtherGuild only reports channels confirmed to belong to another guild. Archived threads
+// aren't in state and deleted channels must reach discord so the feed gets disabled, so both are sent.
+func channelInOtherGuild(elem *QueuedElement) bool {
+	gs := bot.State.GetGuild(elem.GuildID)
+	if gs == nil || gs.GetChannelOrThread(elem.ChannelID) != nil {
+		return false
+	}
+
+	channel, err := common.BotSession.Channel(elem.ChannelID)
+	return err == nil && channel.GuildID != elem.GuildID
+}
+
 func trySendNormal(l *logrus.Entry, elem *QueuedElement) (err error) {
 	send := func(msg *discordgo.MessageSend) error {
 		m, err := common.BotSession.ChannelMessageSendComplex(elem.ChannelID, msg)
@@ -99,9 +146,12 @@ func trySendNormal(l *logrus.Entry, elem *QueuedElement) (err error) {
 		}
 
 		if elem.PublishAnnouncement {
-			_, err = common.BotSession.ChannelMessageCrosspost(elem.ChannelID, m.ID)
+			// the message was already sent, so a failed publish must not disable the feed
+			if _, err := common.BotSession.ChannelMessageCrosspost(elem.ChannelID, m.ID); err != nil {
+				l.WithError(err).WithField("channel_id", elem.ChannelID).Warn("failed publishing mqueue message")
+			}
 		}
-		return err
+		return nil
 	}
 
 	if elem.MessageStr == "" && elem.MessageEmbed == nil && elem.MessageSend == nil {
@@ -126,6 +176,15 @@ func trySendNormal(l *logrus.Entry, elem *QueuedElement) (err error) {
 }
 
 var errGuildNotFound = errors.New("Guild not found")
+
+// messageAvatarURL is the avatar to send with a webhook message. A source's avatar is usually image data
+// that discord only takes when the webhook is created, which already gave the webhook that avatar.
+func messageAvatarURL(avatar string) string {
+	if strings.HasPrefix(avatar, "https://") || strings.HasPrefix(avatar, "http://") {
+		return avatar
+	}
+	return ""
+}
 
 func trySendWebhook(l *logrus.Entry, elem *QueuedElement) (err error) {
 	// Helper to fetch or create the webhook
@@ -161,7 +220,7 @@ func trySendWebhook(l *logrus.Entry, elem *QueuedElement) (err error) {
 		params := &discordgo.WebhookParams{
 			Content:         elem.MessageSend.Content,
 			Username:        elem.WebhookUsername,
-			AvatarURL:       avatar,
+			AvatarURL:       messageAvatarURL(avatar),
 			Embeds:          elem.MessageSend.Embeds,
 			Components:      elem.MessageSend.Components,
 			Flags:           elem.MessageSend.Flags,

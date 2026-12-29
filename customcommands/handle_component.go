@@ -74,12 +74,6 @@ func handleInteractionCreate(evt *eventsystem.EventData) {
 			return
 		}
 
-		cMessage, err := common.BotSession.ChannelMessage(cState.ID, interaction.Message.ID)
-		if err == nil {
-			cMessage.GuildID = cState.GuildID
-			interaction.Message = cMessage
-		}
-
 		cID := interaction.MessageComponentData().CustomID
 
 		// continue only if this component was created by a cc
@@ -99,6 +93,12 @@ func handleInteractionCreate(evt *eventsystem.EventData) {
 				respondRestrictedInteraction(&interaction)
 			}
 			return
+		}
+
+		cMessage, err := common.BotSession.ChannelMessage(cState.ID, interaction.Message.ID)
+		if err == nil {
+			cMessage.GuildID = cState.GuildID
+			interaction.Message = cMessage
 		}
 
 		deferResponseToCCs(&interaction, triggeredCmds)
@@ -160,6 +160,8 @@ func respondRestrictedInteraction(interaction *templates.CustomCommandInteractio
 }
 
 func deferResponseToCCs(interaction *templates.CustomCommandInteraction, ccs []*TriggeredCC) {
+	templates.RecordInteractionGuild(interaction.ID, interaction.GuildID)
+
 	def := &discordgo.InteractionResponse{
 		Data: &discordgo.InteractionResponseData{},
 	}
@@ -293,6 +295,8 @@ func ExecuteCustomCommandFromComponent(cc *models.CustomCommand, gs *dstate.Guil
 	switch interaction.MessageComponentData().ComponentType {
 	case discordgo.ButtonComponent:
 		tmplCtx.Data["IsButton"] = true
+	case discordgo.MenuActionItemComponent:
+		tmplCtx.Data["IsMenuAction"] = true
 	case discordgo.SelectMenuComponent, discordgo.UserSelectMenuComponent, discordgo.RoleSelectMenuComponent, discordgo.MentionableSelectMenuComponent, discordgo.ChannelSelectMenuComponent:
 		tmplCtx.Data["IsMenu"] = true
 		switch interaction.MessageComponentData().ComponentType {
@@ -362,9 +366,10 @@ func ExecuteCustomCommandFromModal(cc *models.CustomCommand, gs *dstate.GuildSet
 		case *discordgo.ActionsRow:
 			for j := 0; j < len(comp.Components); j++ {
 				field, ok := comp.Components[j].(*discordgo.TextInput)
-				if ok {
-					cmdValues = append(cmdValues, field.Value)
+				if !ok {
+					continue
 				}
+				cmdValues = append(cmdValues, field.Value)
 				cID, _ := strings.CutPrefix(field.CustomID, templates.TemplateCustomIDPrefix)
 				modalValues.Set(cID, templates.SDict{
 					"type":      field.Type(),
@@ -417,6 +422,19 @@ func ExecuteCustomCommandFromModal(cc *models.CustomCommand, gs *dstate.GuildSet
 				modalValues.Set(cID, templates.SDict{
 					"type":      cbg.Type(),
 					"value":     cbg.Values,
+					"custom_id": cID,
+				})
+			case *discordgo.ColorPicker:
+				cp, _ := comp.Component.(*discordgo.ColorPicker)
+				cID, _ := strings.CutPrefix(cp.CustomID, templates.TemplateCustomIDPrefix)
+				var value any
+				if cp.Value != nil {
+					value = *cp.Value
+				}
+				cmdValues = append(cmdValues, value)
+				modalValues.Set(cID, templates.SDict{
+					"type":      cp.Type(),
+					"value":     value,
 					"custom_id": cID,
 				})
 			}

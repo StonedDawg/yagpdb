@@ -91,20 +91,29 @@ func runPremium(data *dcmd.Data) (any, error) {
 	}
 
 	return &discordgo.MessageSend{
-		Embeds: []*discordgo.MessageEmbed{embed},
-		Components: []discordgo.TopLevelComponent{
-			premiumActionsRow(discordStoreURL, patreonURL, perksURL, manageURL),
-		},
-		Flags: discordgo.MessageFlagsEphemeral,
+		Components: []discordgo.TopLevelComponent{discordgo.Container{
+			AccentColor: accent,
+			Components: []discordgo.TopLevelComponent{
+				discordgo.TextDisplay{Content: "## YAGPDB Premium\n" + description},
+				premiumActionsRow(premiumSlots > 0, discordStoreURL, patreonURL, perksURL, manageURL),
+			},
+		}},
+		Flags: discordgo.MessageFlagsEphemeral | discordgo.MessageFlagsIsComponentsV2,
 	}, nil
 }
 
-func premiumActionsRow(discordURL, patreonURL, perksURL, manageURL string) discordgo.ActionsRow {
+func premiumActionsRow(hasPremium bool, discordURL, patreonURL, perksURL, manageURL string) discordgo.ActionsRow {
+	if !hasPremium {
+		return discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{
+			discordgo.Button{Style: discordgo.LinkButton, Label: "Get on Discord", URL: discordURL},
+			discordgo.Button{Style: discordgo.LinkButton, Label: "Get on Patreon", URL: patreonURL},
+			discordgo.Button{Style: discordgo.LinkButton, Label: "Premium Perks", URL: perksURL},
+		}}
+	}
+
 	return discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{
-		discordgo.Button{Style: discordgo.LinkButton, Label: "Get on Discord", URL: discordURL},
-		discordgo.Button{Style: discordgo.LinkButton, Label: "Get on Patreon", URL: patreonURL},
-		discordgo.Button{Style: discordgo.LinkButton, Label: "Premium Perks", URL: perksURL},
 		discordgo.Button{Style: discordgo.LinkButton, Label: "Manage Premium", URL: manageURL},
+		discordgo.Button{Style: discordgo.LinkButton, Label: "Upgrade", URL: perksURL},
 	}}
 }
 

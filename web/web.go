@@ -88,6 +88,7 @@ func init() {
 	Templates = template.New("")
 	Templates = Templates.Funcs(template.FuncMap{
 		"mTemplate":               mTemplate,
+		"templateFuncSet":         templateFuncSet,
 		"hasPerm":                 hasPerm,
 		"formatTime":              prettyTime,
 		"checkbox":                tmplCheckbox,
@@ -220,14 +221,22 @@ func IsAcceptingRequests() bool {
 	return atomic.LoadInt32(acceptingRequests) != 0
 }
 
+const (
+	readHeaderTimeout = 10 * time.Second
+	// long enough to upload the largest allowed file on a slow connection
+	readTimeout = 2 * time.Minute
+)
+
 func runServers(mainMuxer *goji.Mux) {
 	if !https {
 		logger.Info("Starting yagpdb web server http:", ListenAddressHTTP)
 
 		server := &http.Server{
-			Addr:        ListenAddressHTTP,
-			Handler:     mainMuxer,
-			IdleTimeout: time.Minute,
+			Addr:              ListenAddressHTTP,
+			Handler:           mainMuxer,
+			IdleTimeout:       time.Minute,
+			ReadHeaderTimeout: readHeaderTimeout,
+			ReadTimeout:       readTimeout,
 		}
 
 		err := server.ListenAndServe()
@@ -249,9 +258,11 @@ func runServers(mainMuxer *goji.Mux) {
 		// launch the redir server
 		go func() {
 			unsafeHandler := &http.Server{
-				Addr:        ListenAddressHTTP,
-				Handler:     certManager.HTTPHandler(http.HandlerFunc(httpsRedirHandler)),
-				IdleTimeout: time.Minute,
+				Addr:              ListenAddressHTTP,
+				Handler:           certManager.HTTPHandler(http.HandlerFunc(httpsRedirHandler)),
+				IdleTimeout:       time.Minute,
+				ReadHeaderTimeout: readHeaderTimeout,
+				ReadTimeout:       readTimeout,
 			}
 
 			err := unsafeHandler.ListenAndServe()
@@ -261,9 +272,11 @@ func runServers(mainMuxer *goji.Mux) {
 		}()
 
 		tlsServer := &http.Server{
-			Addr:        ListenAddressHTTPS,
-			Handler:     mainMuxer,
-			IdleTimeout: time.Minute,
+			Addr:              ListenAddressHTTPS,
+			Handler:           mainMuxer,
+			IdleTimeout:       time.Minute,
+			ReadHeaderTimeout: readHeaderTimeout,
+			ReadTimeout:       readTimeout,
 			TLSConfig: &tls.Config{
 				GetCertificate: certManager.GetCertificate,
 			},
@@ -302,7 +315,7 @@ func setupRoutes() *goji.Mux {
 	RootMux.Handle(pat.Get("/api/:server"), ServerPublicAPIMux)
 	RootMux.Handle(pat.Get("/api/:server/*"), ServerPublicAPIMux)
 
-	ServerPublicAPIMux.Handle(pat.Get("/channelperms/:channel"), RequireActiveServer(APIHandler(HandleChannelPermissions)))
+	ServerPublicAPIMux.Handle(pat.Get("/channelperms/:channel"), RequireActiveServer(RequireServerAdminMiddleware(APIHandler(HandleChannelPermissions))))
 	ServerPublicAPIMux.Handle(pat.Get("/status.json"), RequireActiveServer(APIHandler(HandleGuildStatusJSON)))
 
 	// Server selection has its own handler
@@ -387,6 +400,7 @@ var StaticFilesFS fs.FS = frontend.StaticFiles
 func setupRootMux() {
 	mux := goji.NewMux()
 	RootMux = mux
+	mux.Use(LimitRequestBodyMW)
 
 	if !confDisableRequestLogging.GetBool() {
 		requestLogger := &lumberjack.Logger{

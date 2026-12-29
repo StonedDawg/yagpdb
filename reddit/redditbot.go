@@ -2,15 +2,18 @@ package reddit
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"html"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/botlabs-gg/yagpdb/v2/analytics"
+	"github.com/botlabs-gg/yagpdb/v2/bot/botrest"
 	"github.com/botlabs-gg/yagpdb/v2/common"
 	"github.com/botlabs-gg/yagpdb/v2/common/config"
 	"github.com/botlabs-gg/yagpdb/v2/common/mqueue"
@@ -175,7 +178,7 @@ func NewPostHandler(slow bool) PostHandler {
 
 func (p *PostHandlerImpl) HandleRedditPosts(links []*reddit.Link) {
 	for _, v := range links {
-		if strings.EqualFold(v.Selftext, "[removed]") || strings.EqualFold(v.Selftext, "[deleted]") {
+		if isRemoved(v) {
 			continue
 		}
 
@@ -253,10 +256,6 @@ func (p *PostHandlerImpl) handlePost(post *reddit.Link, filterGuild int64) error
 		"subreddit":    post.Subreddit,
 	}).Debug("Found matched reddit post")
 
-	// Create messages with and without spoilers
-	messageSpoilersEnabled, embedSpoilersEnabled := p.createPostMessage(post, true)
-	messageSpoilersDisabled, embedSpoilersDisabled := p.createPostMessage(post, false)
-
 	for _, item := range filteredItems {
 		idStr := strconv.FormatInt(item.ID, 10)
 
@@ -274,15 +273,23 @@ func (p *PostHandlerImpl) handlePost(post *reddit.Link, filterGuild int64) error
 			},
 		}
 
-		message, embed := messageSpoilersDisabled, embedSpoilersDisabled
-		if item.SpoilersEnabled {
-			message, embed = messageSpoilersEnabled, embedSpoilersEnabled
-		}
-
-		if item.UseEmbeds {
-			qm.MessageEmbed = embed
-		} else {
-			qm.MessageStr = message
+		switch {
+		case item.RedactNSFW && item.UseEmbeds:
+			qm.MessageSend = &discordgo.MessageSend{
+				Components:      createRedactedComponents(post),
+				Flags:           discordgo.MessageFlagsIsComponentsV2,
+				AllowedMentions: discordgo.AllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+			}
+		case item.RedactNSFW:
+			qm.MessageStr = createRedactedPlainMessage(post)
+		case item.UseEmbeds:
+			qm.MessageSend = &discordgo.MessageSend{
+				Components:      createPostComponents(post, item.SpoilersEnabled, p.Slow),
+				Flags:           discordgo.MessageFlagsIsComponentsV2,
+				AllowedMentions: discordgo.AllowedMentions{Parse: []discordgo.AllowedMentionType{}},
+			}
+		default:
+			qm.MessageStr = createPlainMessage(post, item.SpoilersEnabled, p.Slow)
 		}
 
 		mqueue.QueueMessage(qm)
@@ -294,8 +301,19 @@ func (p *PostHandlerImpl) handlePost(post *reddit.Link, filterGuild int64) error
 	return nil
 }
 
-func (p *PostHandlerImpl) FilterFeeds(feeds []*models.RedditFeed, post *reddit.Link) []*models.RedditFeed {
-	filteredItems := make([]*models.RedditFeed, 0, len(feeds))
+// matchedFeed is a feed a post goes to. RedactNSFW is set for an NSFW post in a channel that isn't age restricted.
+type matchedFeed struct {
+	*models.RedditFeed
+	RedactNSFW bool
+}
+
+func (p *PostHandlerImpl) FilterFeeds(feeds []*models.RedditFeed, post *reddit.Link) []matchedFeed {
+	filteredItems := make([]matchedFeed, 0, len(feeds))
+
+	limit := confMaxPostsHourFast.GetInt()
+	if p.Slow {
+		limit = confMaxPostsHourSlow.GetInt()
+	}
 
 OUTER:
 	for _, c := range feeds {
@@ -306,149 +324,167 @@ OUTER:
 			}
 		}
 
-		limit := confMaxPostsHourFast.GetInt()
-		if p.Slow {
-			limit = confMaxPostsHourSlow.GetInt()
+		if post.Over18 && c.FilterNSFW == FilterNSFWIgnore {
+			continue
+		} else if !post.Over18 && c.FilterNSFW == FilterNSFWRequire {
+			continue
 		}
 
-		// apply ratelimiting
+		if p.Slow && post.Score < c.MinUpvotes {
+			continue
+		}
+
+		if !matchesFilters(c, post) {
+			continue
+		}
+
+		redact := false
+		if post.Over18 {
+			restricted, reachable := channelAgeRestricted(c)
+			if !reachable {
+				continue
+			}
+			redact = !restricted
+		}
+
+		// Checked last, so posts the feed skips don't use up its hourly limit
 		if !p.ratelimiter.CheckIncrement(time.Now(), c.GuildID, limit) {
 			continue
 		}
 
-		if post.Over18 && c.FilterNSFW == FilterNSFWIgnore {
-			// NSFW and we ignore nsfw posts
-			continue
-		} else if !post.Over18 && c.FilterNSFW == FilterNSFWRequire {
-			// Not NSFW and we only care about nsfw posts
-			continue
-		}
-
-		if p.Slow {
-			if post.Score < c.MinUpvotes {
-				// less than required upvotes
-				continue
-			}
-		}
-
-		filteredItems = append(filteredItems, c)
+		filteredItems = append(filteredItems, matchedFeed{RedditFeed: c, RedactNSFW: redact})
 	}
 
 	return filteredItems
 }
 
-func (p *PostHandlerImpl) createPostMessage(post *reddit.Link, allowSpoilers bool) (string, *discordgo.MessageEmbed) {
-	plainMessage := fmt.Sprintf("**r/[%s](<%s>): [%s](<%s>)**\n*by %s*",
-		post.Subreddit, "https://reddit.com/r/"+post.Subreddit, html.UnescapeString(post.Title), "https://redd.it/"+post.ID, post.Author)
-
-	if p.Slow {
-		plainMessage = fmt.Sprintf("%s • %d ⬆ %d ⬇",
-			plainMessage, post.Ups, post.Downs)
+// matchesFilters applies a feed's flair and title filters, which only premium servers can set. Each
+// term is a word or phrase matched as a whole, ignoring case.
+func matchesFilters(feed *models.RedditFeed, post *reddit.Link) bool {
+	flair := unescape(post.LinkFlairText)
+	if len(feed.FilterFlairs) > 0 && !containsAnyPhrase(flair, feed.FilterFlairs) {
+		return false
 	}
-	plainMessage += "\n"
-
-	plainBody := ""
-	parentSpoiler := false
-	if post.IsSelf {
-		plainBody = common.CutStringShort(html.UnescapeString(post.Selftext), 250)
-	} else if post.CrosspostParent != "" && len(post.CrosspostParentList) > 0 {
-		// Handle cross posts
-		parent := post.CrosspostParentList[0]
-		plainBody += "**" + html.UnescapeString(parent.Title) + "**\n"
-
-		if parent.IsSelf {
-			plainBody += common.CutStringShort(html.UnescapeString(parent.Selftext), 250)
-		} else {
-			plainBody += parent.URL
-		}
-
-		if parent.Spoiler {
-			parentSpoiler = true
-		}
-	} else {
-		plainBody = post.URL
+	if containsAnyPhrase(flair, feed.FilterExcludedFlairs) {
+		return false
 	}
 
-	if (post.Spoiler || parentSpoiler) && allowSpoilers {
-		plainMessage += "|| " + plainBody + " ||"
-	} else {
-		plainMessage += plainBody
+	title := unescape(post.Title)
+	if len(feed.FilterKeywords) > 0 && !containsAnyPhrase(title, feed.FilterKeywords) {
+		return false
 	}
 
-	footer := &discordgo.MessageEmbedFooter{
-		Text: fmt.Sprintf("Fast feed from r/%s", post.Subreddit),
-	}
+	return !containsAnyPhrase(title, feed.FilterExcludedKeywords)
+}
 
-	if p.Slow {
-		footer.Text = fmt.Sprintf("Slow feed from r/%s • %d ⬆ %d ⬇", post.Subreddit, post.Ups, post.Downs)
-	}
-
-	embed := &discordgo.MessageEmbed{
-		Author: &discordgo.MessageEmbedAuthor{
-			URL:  "https://reddit.com/u/" + post.Author,
-			Name: post.Author,
-		},
-		Provider: &discordgo.MessageEmbedProvider{
-			Name: "Reddit",
-			URL:  "https://reddit.com",
-		},
-		Description: "**" + html.UnescapeString(post.Title) + "**\n",
-		Timestamp:   time.Unix(int64(post.CreatedUtc), 0).Format(time.RFC3339),
-		Footer:      footer,
-	}
-	embed.URL = "https://redd.it/" + post.ID
-	if post.IsSelf {
-		//  Handle Self posts
-		embed.Title = "New self post"
-		if post.Spoiler && allowSpoilers {
-			embed.Description += "|| " + common.CutStringShort(html.UnescapeString(post.Selftext), 250) + " ||"
-		} else {
-			embed.Description += common.CutStringShort(html.UnescapeString(post.Selftext), 250)
-		}
-
-		embed.Color = 0xc3fc7e
-	} else if post.CrosspostParent != "" && len(post.CrosspostParentList) > 0 {
-		//  Handle crossposts
-		embed.Title = "New Crosspost"
-
-		parent := post.CrosspostParentList[0]
-		embed.Description += "**" + html.UnescapeString(parent.Title) + "**\n"
-		if parent.IsSelf {
-			// Cropsspost was a self post
-			embed.Color = 0xc3fc7e
-			if parent.Spoiler && allowSpoilers {
-				embed.Description += "|| " + common.CutStringShort(html.UnescapeString(parent.Selftext), 250) + " ||"
-			} else {
-				embed.Description += common.CutStringShort(html.UnescapeString(parent.Selftext), 250)
-			}
-		} else {
-			// cross post was a link most likely
-			embed.Color = 0x718aed
-			embed.Description += parent.URL
-			if parent.Media.Type == "" && !parent.Spoiler && parent.PostHint == "image" {
-				embed.Image = &discordgo.MessageEmbedImage{
-					URL: parent.URL,
-				}
-			}
-		}
-	} else {
-		//  Handle Link posts
-		embed.Color = 0x718aed
-		embed.Title = "New link post"
-		embed.Description += post.URL
-
-		if post.Media.Type == "" && !post.Spoiler && post.PostHint == "image" {
-			embed.Image = &discordgo.MessageEmbedImage{
-				URL: post.URL,
-			}
+func containsAnyPhrase(s string, phrases []string) bool {
+	for _, phrase := range phrases {
+		if containsPhrase(s, phrase) {
+			return true
 		}
 	}
+	return false
+}
 
-	if post.Spoiler && allowSpoilers {
-		embed.Title += " [spoiler]"
+// containsPhrase reports whether the phrase is in s as whole words, so "art" doesn't match "party".
+func containsPhrase(s, phrase string) bool {
+	s = strings.ToLower(s)
+	phrase = strings.ToLower(strings.TrimSpace(phrase))
+	if phrase == "" {
+		return false
 	}
 
-	return plainMessage, embed
+	for offset := 0; ; {
+		i := strings.Index(s[offset:], phrase)
+		if i < 0 {
+			return false
+		}
+
+		start, end := offset+i, offset+i+len(phrase)
+		before, _ := utf8.DecodeLastRuneInString(s[:start])
+		after, _ := utf8.DecodeRuneInString(s[end:])
+		if (start == 0 || !isWordRune(before)) && (end == len(s) || !isWordRune(after)) {
+			return true
+		}
+
+		_, size := utf8.DecodeRuneInString(s[start:])
+		offset = start + size
+	}
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func isRemoved(post *reddit.Link) bool {
+	if post.RemovedByCategory != "" {
+		return true
+	}
+
+	return strings.EqualFold(post.Selftext, "[removed]") || strings.EqualFold(post.Selftext, "[deleted]")
+}
+
+var nsfwChannelCache = common.CacheSet.RegisterSlot("reddit_nsfw_channel", func(key any) (any, error) {
+	channel, err := common.BotSession.Channel(key.(int64))
+	if err != nil {
+		return false, err
+	}
+	return channel.NSFW, nil
+}, int64(0))
+
+var ageRestrictedGuildCache = common.CacheSet.RegisterSlot("reddit_age_restricted_guild", func(key any) (any, error) {
+	guild, err := common.BotSession.Guild(key.(int64))
+	if err != nil {
+		return false, err
+	}
+	return guild.AgeRestricted(), nil
+}, int64(0))
+
+var botStateAgeRestriction = botrest.GetChannelAgeRestricted
+
+// channelAgeRestricted asks the bot's state first, which is current and costs no discord requests, and asks
+// discord when the bot node can't answer. Every channel of an age restricted server counts as age restricted,
+// though its own nsfw flag stays false. A failed lookup counts as not age restricted, so the post is redacted
+// rather than posted somewhere it shouldn't be. A feed whose channel is gone or out of reach is disabled and
+// reported unreachable, as sending to it would.
+var channelAgeRestricted = func(feed *models.RedditFeed) (restricted, reachable bool) {
+	state, err := botStateAgeRestriction(feed.GuildID, feed.ChannelID)
+	if err == nil && state.Found {
+		return state.Restricted, true
+	}
+	if err != nil {
+		logger.WithError(err).WithField("guild_id", feed.GuildID).Debug("bot state couldn't tell if the reddit feed channel is age restricted, asking discord")
+	}
+
+	nsfw, err := nsfwChannelCache.Get(feed.ChannelID)
+	if err != nil {
+		if channelUnreachable(err) {
+			logger.WithError(err).WithField("guild_id", feed.GuildID).WithField("feed_id", feed.ID).Warn("disabling reddit feed, channel is gone or out of reach")
+			disableFeed(feed, mqueue.DisableReason(err))
+			return false, false
+		}
+
+		logger.WithError(err).WithField("guild_id", feed.GuildID).WithField("channel_id", feed.ChannelID).Warn("failed checking if reddit feed channel is age restricted")
+		return false, true
+	}
+	if nsfw.(bool) {
+		return true, true
+	}
+
+	guildRestricted, err := ageRestrictedGuildCache.Get(feed.GuildID)
+	if err != nil {
+		logger.WithError(err).WithField("guild_id", feed.GuildID).Warn("failed checking if reddit feed server is age restricted")
+		return false, true
+	}
+	return guildRestricted.(bool), true
+}
+
+func channelUnreachable(err error) bool {
+	var restErr *discordgo.RESTError
+	if !errors.As(err, &restErr) || restErr.Message == nil {
+		return false
+	}
+	return restErr.Message.Code == discordgo.ErrCodeUnknownChannel || restErr.Message.Code == discordgo.ErrCodeMissingAccess
 }
 
 type RedditIdSlice []string

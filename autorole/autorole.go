@@ -1,6 +1,8 @@
 package autorole
 
 import (
+	"slices"
+
 	"github.com/botlabs-gg/yagpdb/v2/common"
 	"github.com/botlabs-gg/yagpdb/v2/lib/discordgo"
 )
@@ -33,8 +35,8 @@ func RegisterPlugin() {
 }
 
 type AutoroleConfig struct {
-	Role             int64   `json:",string" valid:"role,true"`
-	Roles            []int64 `json:"role" valid:"role,true"`
+	Role             int64   `json:",string" valid:"role,true" grantable:"true"`
+	AdditionalRoles  []int64 `valid:"role,true" grantable:"true"`
 	RequiredDuration int     `valid:"0,"`
 
 	RequiredRoles            []int64 `valid:"role,true"`
@@ -42,6 +44,36 @@ type AutoroleConfig struct {
 	OnlyOnJoin               bool
 	AssignRoleAfterScreening bool
 	IgnoreBots               bool
+
+	// Configs saved before multiple autoroles have an unused "role" array, which would otherwise match
+	// Role case-insensitively and fail to decode.
+	LegacyRoles []int64 `json:"role,omitempty" schema:"-"`
+}
+
+const MaxAutorolesPremium = 5
+
+func (conf *AutoroleConfig) AllRoles() []int64 {
+	if conf.Role == 0 {
+		return nil
+	}
+
+	roles := []int64{conf.Role}
+	for _, r := range conf.AdditionalRoles {
+		if r != 0 && !slices.Contains(roles, r) {
+			roles = append(roles, r)
+		}
+	}
+	return roles
+}
+
+func (conf *AutoroleConfig) MissingRoles(currentRoles []int64) []int64 {
+	var missing []int64
+	for _, r := range conf.AllRoles() {
+		if !slices.Contains(currentRoles, r) {
+			missing = append(missing, r)
+		}
+	}
+	return missing
 }
 
 const (
@@ -58,5 +90,6 @@ func GetAutoroleConfig(guildID int64) (*AutoroleConfig, error) {
 	if err != nil {
 		logger.WithError(err).WithField("guild", guildID).Error("failed retreiving autorole config")
 	}
+	conf.LegacyRoles = nil
 	return conf, err
 }

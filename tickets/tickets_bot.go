@@ -14,6 +14,8 @@ import (
 	"github.com/botlabs-gg/yagpdb/v2/bot/eventsystem"
 	"github.com/botlabs-gg/yagpdb/v2/commands"
 	"github.com/botlabs-gg/yagpdb/v2/common"
+	"github.com/botlabs-gg/yagpdb/v2/common/cplogs"
+	"github.com/botlabs-gg/yagpdb/v2/common/pubsub"
 	"github.com/botlabs-gg/yagpdb/v2/common/templates"
 	"github.com/botlabs-gg/yagpdb/v2/lib/discordgo"
 	"github.com/botlabs-gg/yagpdb/v2/lib/dstate"
@@ -28,6 +30,46 @@ var _ bot.BotInitHandler = (*Plugin)(nil)
 func (p *Plugin) BotInit() {
 	eventsystem.AddHandlerAsyncLast(p, p.handleChannelRemoved, eventsystem.EventChannelDelete)
 	eventsystem.AddHandlerAsyncLast(p, p.handleInteractionCreate, eventsystem.EventInteractionCreate)
+	pubsub.AddHandler(openMessageTestEvent, handleOpenMessageTest, OpenMessageTest{})
+}
+
+const openMessageTestEvent = "tickets_open_message_test"
+
+const testTicketReason = "This is a test ticket"
+
+// OpenMessageTest runs the ticket open message from the control panel in the ticket log channel, with the member
+// who asked for it as the ticket author
+type OpenMessageTest struct {
+	Source        string `json:"source"`
+	AppendButtons int64  `json:"append_buttons"`
+	ChannelID     int64  `json:"channel_id"`
+	UserID        int64  `json:"user_id"`
+}
+
+func handleOpenMessageTest(evt *pubsub.Event) {
+	test := evt.Data.(*OpenMessageTest)
+
+	gs := bot.State.GetGuild(evt.TargetGuildInt)
+	if gs == nil {
+		return
+	}
+
+	cs := gs.GetChannel(test.ChannelID)
+	if cs == nil {
+		return
+	}
+
+	ms, err := bot.GetMember(gs.ID, test.UserID)
+	if err != nil {
+		logger.WithError(err).WithField("guild", gs.ID).Warn("Failed fetching member for a ticket open message test")
+		return
+	}
+
+	// nested so the test can't open a real ticket through createTicket
+	err = sendTicketOpenMessage(gs, cs, ms, test.Source, test.AppendButtons, testTicketReason, templates.ExecutedFromNestedCommandTemplate)
+	if err != nil {
+		logger.WithError(err).WithField("guild", gs.ID).Error("failed sending ticket open message test")
+	}
 }
 
 func (p *Plugin) handleChannelRemoved(evt *eventsystem.EventData) (retry bool, err error) {
@@ -51,11 +93,12 @@ func (t TicketUserError) Error() string {
 }
 
 const (
-	ErrNoTicketCategory    TicketUserError = "No category for ticket channels set"
-	ErrNoThreadChannel     TicketUserError = "No thread channel for ticket channels set"
-	ErrTitleTooLong        TicketUserError = "Title is too long (max 90 characters.) Please shorten it down, you can add more details in the ticket after it has been created"
-	ErrMaxOpenTickets      TicketUserError = "You're currently in over 10 open tickets on this server, please close some of the ones you're in."
-	ErrMaxCategoryChannels TicketUserError = "Max channels in category reached (50)"
+	ErrNoTicketCategory     TicketUserError = "No category for ticket channels set"
+	ErrNoThreadChannel      TicketUserError = "No thread channel for ticket channels set"
+	ErrTitleTooLong         TicketUserError = "Title is too long (max 90 characters.) Please shorten it down, you can add more details in the ticket after it has been created"
+	ErrMaxOpenTickets       TicketUserError = "You're currently in over 10 open tickets on this server, please close some of the ones you're in."
+	ErrMaxCategoryChannels  TicketUserError = "Max channels in category reached (50)"
+	ErrTicketOpenInProgress TicketUserError = "Another ticket is still being opened for you, please try again in a moment."
 )
 
 const (
@@ -69,6 +112,15 @@ func CreateTicket(ctx context.Context, gs *dstate.GuildSet, ms *dstate.MemberSta
 	}
 
 	if checkMaxTickets {
+		lock, err := common.BlockingLeasedLockRedisKey(fmt.Sprintf("tickets_open:%d:%d", gs.ID, ms.User.ID), time.Second*10, time.Second*30)
+		if err != nil {
+			if errors.Is(err, common.ErrMaxLockAttemptsExceeded) {
+				return gs, nil, ErrTicketOpenInProgress
+			}
+			return gs, nil, err
+		}
+		defer lock.Unlock()
+
 		inCurrentTickets, err := models.Tickets(
 			qm.Where("closed_at IS NULL"),
 			qm.Where("guild_id = ?", gs.ID),
@@ -79,7 +131,8 @@ func CreateTicket(ctx context.Context, gs *dstate.GuildSet, ms *dstate.MemberSta
 
 		count := 0
 		for _, v := range inCurrentTickets {
-			if gs.GetChannel(v.ChannelID) != nil {
+			// a just created ticket's channel may not have reached the state yet
+			if gs.GetChannelOrThread(v.ChannelID) != nil || time.Since(v.CreatedAt) < time.Minute {
 				count++
 			}
 		}
@@ -166,36 +219,12 @@ func CreateTicket(ctx context.Context, gs *dstate.GuildSet, ms *dstate.MemberSta
 		gs.Channels = append(gs.Channels, cs)
 	}
 
-	tmplCTX := templates.NewContext(gs, &cs, ms)
+	executedFrom := templates.ExecutedFromCommandTemplate
 	if executedByCommandTemplate {
-		tmplCTX.ExecutedFrom = templates.ExecutedFromNestedCommandTemplate
-	} else {
-		tmplCTX.ExecutedFrom = templates.ExecutedFromCommandTemplate
+		executedFrom = templates.ExecutedFromNestedCommandTemplate
 	}
 
-	tmplCTX.Name = "ticket open message"
-	tmplCTX.Data["Reason"] = topic
-	ticketOpenMsg := conf.TicketOpenMSG
-	if ticketOpenMsg == "" {
-		ticketOpenMsg = DefaultTicketMsg
-	}
-
-	if conf.AppendButtons&AppendButtonsClose == AppendButtonsClose {
-		tmplCTX.CurrentFrame.ComponentsToSend = append(tmplCTX.CurrentFrame.ComponentsToSend, discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{discordgo.Button{
-			Label:    "Close Ticket",
-			CustomID: "tickets-close",
-			Style:    discordgo.DangerButton,
-		}}})
-	}
-	if conf.AppendButtons&AppendButtonsCloseWithReason == AppendButtonsCloseWithReason {
-		tmplCTX.CurrentFrame.ComponentsToSend = append(tmplCTX.CurrentFrame.ComponentsToSend, discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{discordgo.Button{
-			Label:    "Close Ticket with Reason",
-			CustomID: "tickets-close-reason",
-			Style:    discordgo.SecondaryButton,
-		}}})
-	}
-
-	err = tmplCTX.ExecuteAndSendWithErrors(ticketOpenMsg, channel.ID)
+	err = sendTicketOpenMessage(gs, &cs, ms, conf.TicketOpenMSG, conf.AppendButtons, topic, executedFrom)
 	if err != nil {
 		logger.WithError(err).WithField("guild", gs.ID).Error("failed sending ticket open message")
 	}
@@ -209,6 +238,34 @@ func CreateTicket(ctx context.Context, gs *dstate.GuildSet, ms *dstate.MemberSta
 
 	// And done setting up the ticket
 	return gs, dbModel, nil
+}
+
+func sendTicketOpenMessage(gs *dstate.GuildSet, cs *dstate.ChannelState, ms *dstate.MemberState, source string, appendButtons int64, topic string, executedFrom templates.ExecutedFromType) error {
+	tmplCTX := templates.NewContext(gs, cs, ms)
+	tmplCTX.ExecutedFrom = executedFrom
+	tmplCTX.Name = "ticket open message"
+	tmplCTX.Data["Reason"] = topic
+
+	if source == "" {
+		source = DefaultTicketMsg
+	}
+
+	if appendButtons&AppendButtonsClose == AppendButtonsClose {
+		tmplCTX.CurrentFrame.ComponentsToSend = append(tmplCTX.CurrentFrame.ComponentsToSend, discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{discordgo.Button{
+			Label:    "Close Ticket",
+			CustomID: "tickets-close",
+			Style:    discordgo.DangerButton,
+		}}})
+	}
+	if appendButtons&AppendButtonsCloseWithReason == AppendButtonsCloseWithReason {
+		tmplCTX.CurrentFrame.ComponentsToSend = append(tmplCTX.CurrentFrame.ComponentsToSend, discordgo.ActionsRow{Components: []discordgo.InteractiveComponent{discordgo.Button{
+			Label:    "Close Ticket with Reason",
+			CustomID: "tickets-close-reason",
+			Style:    discordgo.SecondaryButton,
+		}}})
+	}
+
+	return tmplCTX.ExecuteAndSendWithErrors(source, cs.ID)
 }
 
 func openTicket(ctx context.Context, gs *dstate.GuildSet, ms *dstate.MemberState, conf *models.TicketConfig, reason string) (string, error) {
@@ -360,12 +417,9 @@ func handleButton(evt *eventsystem.EventData, ic *discordgo.InteractionCreate, m
 			Participants: participants,
 		}
 
-		common.BotSession.CreateInteractionResponse(ic.ID, ic.Token, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: closingTicketMsg,
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
+		common.BotSession.CreateFollowupMessage(ic.ApplicationID, ic.Token, &discordgo.WebhookParams{
+			Content: closingTicketMsg,
+			Flags:   discordgo.MessageFlagsEphemeral,
 		})
 		response.Data.Content, err = closeTicket(evt.GS, currentTicket, currentChannel, conf, member.User, "", evt.Context())
 	case "close-reason":
@@ -432,12 +486,9 @@ func handleModal(evt *eventsystem.EventData, ic *discordgo.InteractionCreate, me
 			Participants: participants,
 		}
 
-		common.BotSession.CreateInteractionResponse(ic.ID, ic.Token, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseChannelMessageWithSource,
-			Data: &discordgo.InteractionResponseData{
-				Content: closingTicketMsg,
-				Flags:   discordgo.MessageFlagsEphemeral,
-			},
+		common.BotSession.CreateFollowupMessage(ic.ApplicationID, ic.Token, &discordgo.WebhookParams{
+			Content: closingTicketMsg,
+			Flags:   discordgo.MessageFlagsEphemeral,
 		})
 		response.Data.Content, err = closeTicket(evt.GS, currentTicket, currentChannel, conf, member.User, value, evt.Context())
 	}
@@ -541,6 +592,8 @@ func (p *Plugin) handleInteractionCreate(evt *eventsystem.EventData) (retry bool
 	return false, nil
 }
 
+var panelLogKeyDisabledThreadedTickets = cplogs.RegisterActionFormat(&cplogs.ActionFormat{Key: "tickets_disabled_threaded", FormatString: "Turned off threaded tickets, because premium was removed from the server"})
+
 func (p *Plugin) OnRemovedPremiumGuild(guildID int64) error {
 	ctx := context.Background()
 	config, err := models.FindTicketConfigG(ctx, guildID)
@@ -554,6 +607,8 @@ func (p *Plugin) OnRemovedPremiumGuild(guildID int64) error {
 		_, err := config.UpdateG(ctx, boil.Whitelist("use_threaded_tickets"))
 		if err != nil {
 			logger.WithError(err).WithField("guild", guildID).Error("failed disabling threaded tickets")
+		} else {
+			cplogs.AddBotEntry(guildID, panelLogKeyDisabledThreadedTickets)
 		}
 	}
 

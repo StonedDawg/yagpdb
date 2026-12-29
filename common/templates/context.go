@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/url"
 	"reflect"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,30 +64,13 @@ var (
 		"print":        withOutputLimit(fmt.Sprint, MaxStringLength),
 		"println":      withOutputLimit(fmt.Sprintln, MaxStringLength),
 		"printf":       withOutputLimitF(fmt.Sprintf, MaxStringLength),
+		"html":         withOutputLimit(template.HTMLEscaper, MaxStringLength),
+		"js":           withOutputLimit(template.JSEscaper, MaxStringLength),
+		"urlquery":     withOutputLimit(template.URLQueryEscaper, MaxStringLength),
 		"sanitizeText": confusables.SanitizeText,
 
 		// regexp
 		"reQuoteMeta": regexp.QuoteMeta,
-
-		// math
-		"abs":        tmplAbs,
-		"add":        add,
-		"cbrt":       tmplCbrt,
-		"div":        tmplDiv,
-		"fdiv":       tmplFDiv,
-		"log":        tmplLog,
-		"mathConst":  tmplMathConstant,
-		"max":        tmplMax,
-		"min":        tmplMin,
-		"mod":        tmplMod,
-		"mult":       tmplMult,
-		"pow":        tmplPow,
-		"round":      tmplRound,
-		"roundCeil":  tmplRoundCeil,
-		"roundEven":  tmplRoundEven,
-		"roundFloor": tmplRoundFloor,
-		"sqrt":       tmplSqrt,
-		"sub":        tmplSub,
 
 		// bitwise ops
 		"bitwiseAnd":        tmplBitwiseAnd,
@@ -108,6 +94,8 @@ var (
 		"ccheckboxGroup":   CreateCheckboxGroup,
 		"ccheckbox":        CreateCheckbox,
 		"cfileUpload":		CreateFileUpload,
+		"coverflowMenu":    CreateOverflowMenu,
+		"ccolorPicker":     CreateColorPicker,
 
 		// message builders
 		"cembed":             CreateEmbed,
@@ -255,11 +243,18 @@ type Context struct {
 
 	IsPremium bool
 
-	RegexCache map[string]*regexp.Regexp
+	RegexCache       map[string]*regexp.Regexp
+	regexProgramSize int
 
 	CurrentFrame *ContextFrame
 
 	ExecutedFrom ExecutedFromType
+
+	// RunningCCs are the custom commands already executing in this synchronous execCC chain, whose locks are held.
+	RunningCCs []int64
+
+	// execUsage is shared by nested template executions so they draw from the parent's budget.
+	execUsage *template.Usage
 
 	contextFuncsAdded bool
 }
@@ -335,9 +330,22 @@ func NewContext(gs *dstate.GuildSet, cs *dstate.ChannelState, ms *dstate.MemberS
 	return ctx
 }
 
+var AllFuncNames = sync.OnceValue(func() []string {
+	c := NewContext(nil, nil, nil)
+	c.setupContextFuncs()
+	names := slices.Concat(slices.Collect(maps.Keys(StandardFuncMap)), slices.Collect(maps.Keys(c.ContextFuncs)))
+	slices.Sort(names)
+	return slices.Compact(names)
+})
+
 func (c *Context) setupContextFuncs() {
 	for _, f := range contextSetupFuncs {
 		f(c)
+	}
+
+	// setup funcs from other packages assign ContextFuncs directly
+	for _, name := range c.DisabledContextFuncs {
+		delete(c.ContextFuncs, name)
 	}
 
 	c.contextFuncsAdded = true
@@ -435,7 +443,20 @@ const (
 	LogAllocAbove = 25 << 20
 )
 
-func (c *Context) Execute(source string) (string, error) {
+func (c *Context) Execute(source string) (out string, err error) {
+	// The template engine re-panics runtime errors, and templates run from goroutines that don't
+	// recover, where a panic would take down every shard on the node.
+	defer func() {
+		if r := recover(); r != nil {
+			fields := logrus.Fields{"executed_from": c.ExecutedFrom, "stack": string(debug.Stack())}
+			if c.GS != nil {
+				fields["guild_id"] = c.GS.ID
+			}
+			logger.WithFields(fields).Errorf("recovered panic executing template: %v", r)
+			out, err = "", errors.New("internal error executing template")
+		}
+	}()
+
 	if c.Msg == nil {
 		// Construct a fake message
 		c.Msg = new(discordgo.Message)
@@ -494,6 +515,17 @@ func putOutputBuffer(buf *bytes.Buffer) {
 	outputBufferPool.Put(buf)
 }
 
+const maxOutputLength = 25000
+
+var errOutputTooBig = errors.New("response grew too big (>25k)")
+
+func checkPrintSize(v any) error {
+	if exceedsSerializedSize(sizeModeFormat, maxOutputLength, v) {
+		return errOutputTooBig
+	}
+	return nil
+}
+
 func (c *Context) executeParsed() (string, error) {
 	parsed := c.CurrentFrame.parsedTemplate
 
@@ -508,20 +540,25 @@ func (c *Context) executeParsed() (string, error) {
 			parsed = parsed.MaxOps(MaxOpsEvalNormal).MaxAllocBytes(MaxAllocEvalNormal)
 		}
 	}
+	parsed = parsed.PrintCheck(checkPrintSize).MethodCheck(checkTemplateMethod).MethodCost(templateMethodCost)
 
 	buf := getOutputBuffer()
 	defer putOutputBuffer(buf)
-	w := LimitWriter(buf, 25000)
+	w := LimitWriter(buf, maxOutputLength)
 
 	started := time.Now()
 
-	//log only if execution takes longer than 5 seconds
-	timer := time.AfterFunc(5*time.Second, func() {
-		logger.WithFields(logrus.Fields{
-			"guild_id":      c.GS.ID,
-			"executed_from": c.ExecutedFrom,
-			"cc_id":         c.Data["CCID"],
-		}).Warn("Template execution is taking longer than 5 seconds")
+	// log only if execution takes longer than 10 seconds. The fields are copied first, the timer runs on its own
+	// goroutine and c.Data is written while the template executes, a concurrent map access is a fatal error.
+	slowFields := logrus.Fields{
+		"executed_from": c.ExecutedFrom,
+		"cc_id":         c.Data["CCID"],
+	}
+	if c.GS != nil {
+		slowFields["guild_id"] = c.GS.ID
+	}
+	timer := time.AfterFunc(10*time.Second, func() {
+		logger.WithFields(slowFields).Warn("Template execution is taking longer than 10 seconds")
 	})
 
 	var err error
@@ -530,7 +567,7 @@ func (c *Context) executeParsed() (string, error) {
 	defer func() {
 		timer.Stop()
 		dur := time.Since(started)
-		if dur > 5*time.Second {
+		if dur > 10*time.Second {
 			logger.WithFields(logrus.Fields{
 				"guild_id":      c.GS.ID,
 				"executed_from": c.ExecutedFrom,
@@ -541,15 +578,24 @@ func (c *Context) executeParsed() (string, error) {
 		}
 	}()
 
-	allocated, err := parsed.ExecuteCountingAlloc(w, c.Data)
-	if allocated > LogAllocAbove {
-		logger.WithFields(logrus.Fields{
-			"guild_id":      c.GS.ID,
+	nested := c.execUsage != nil
+	if !nested {
+		c.execUsage = &template.Usage{}
+		defer func() { c.execUsage = nil }()
+	}
+
+	err = parsed.ExecuteWithUsage(w, c.Data, c.execUsage)
+	if allocated := c.execUsage.AllocatedBytes; !nested && allocated > LogAllocAbove {
+		fields := logrus.Fields{
 			"executed_from": c.ExecutedFrom,
 			"cc_id":         c.Data["CCID"],
 			"allocated_mb":  allocated >> 20,
 			"success":       err == nil,
-		}).Warn("Template allocated a lot of memory")
+		}
+		if c.GS != nil {
+			fields["guild_id"] = c.GS.ID
+		}
+		logger.WithFields(fields).Warn("Template allocated a lot of memory")
 	}
 
 	if c.FixedOutput != "" {
@@ -559,7 +605,7 @@ func (c *Context) executeParsed() (string, error) {
 	result := buf.String()
 	if err != nil {
 		if err == io.ErrShortWrite {
-			err = errors.New("response grew too big (>25k)")
+			err = errOutputTooBig
 		}
 
 		return result, errors.WithMessage(err, "Failed executing template")
@@ -732,11 +778,11 @@ func (c *Context) SendResponse(content string) (m *discordgo.Message, err error)
 		}
 		if !c.CurrentFrame.EphemeralResponse {
 			if len(c.CurrentFrame.AddResponseReactionNames) > 0 {
-				go func(frame *ContextFrame) {
-					for _, v := range frame.AddResponseReactionNames {
+				go func(names []string) {
+					for _, v := range names {
 						common.BotSession.MessageReactionAdd(m.ChannelID, m.ID, v)
 					}
-				}(c.CurrentFrame)
+				}(slices.Clone(c.CurrentFrame.AddResponseReactionNames))
 			}
 
 			if c.CurrentFrame.PublishResponse && c.CurrentFrame.CS.Type == discordgo.ChannelTypeGuildNews {
@@ -839,14 +885,6 @@ func baseContextFuncs(c *Context) {
 
 	// Message send functions
 	c.addContextFunc("sendDM", c.tmplSendDM)
-
-	//TODO: Remove these component functions
-	c.addContextFunc("sendComponentMessageRetID", c.tmplSendComponentsMessage(true, true))
-	c.addContextFunc("sendComponentMessage", c.tmplSendComponentsMessage(true, false))
-	c.addContextFunc("sendComponentMessageNoEscape", c.tmplSendComponentsMessage(false, false))
-	c.addContextFunc("sendComponentMessageNoEscapeRetID", c.tmplSendComponentsMessage(false, true))
-	c.addContextFunc("editComponentMessage", c.tmplEditComponentsMessage(true))
-	c.addContextFunc("editComponentMessageNoEscape", c.tmplEditComponentsMessage(false))
 
 	c.addContextFunc("sendMessage", c.tmplSendMessage(true, false))
 	c.addContextFunc("sendMessageNoEscape", c.tmplSendMessage(false, false))
@@ -1035,7 +1073,7 @@ func LimitWriter(w io.Writer, n int64) io.Writer {
 
 func MaybeScheduledDeleteMessage(guildID, channelID, messageID int64, delaySeconds int, token string) {
 	if delaySeconds > 10 && token == "" {
-		err := scheduledevents2.ScheduleDeleteMessages(guildID, channelID, time.Now().Add(time.Second*time.Duration(delaySeconds)), messageID)
+		err := scheduledevents2.ScheduleDeleteMessages(guildID, channelID, scheduledevents2.After(int64(delaySeconds), time.Second), messageID)
 		if err != nil {
 			logger.WithError(err).Error("failed scheduling message deletion")
 		}
@@ -1062,6 +1100,9 @@ func MaybeScheduledDeleteMessage(guildID, channelID, messageID int64, delaySecon
 }
 
 func isContainer(v any) bool {
+	if _, ok := v.(*ComponentBuilder); ok {
+		return true
+	}
 	rv, _ := indirect(reflect.ValueOf(v))
 	switch rv.Kind() {
 	case reflect.Array, reflect.Slice, reflect.Map:
@@ -1071,62 +1112,230 @@ func isContainer(v any) bool {
 	}
 }
 
-// Cyclic value detection is modified from encoding/json/encode.go.
-const startDetectingCyclesAfter = 250
-
-type cyclicValueDetector struct {
-	ptrLevel uint
-	ptrSeen  map[any]struct{}
+// cycleTarget is the container a value is being inserted into. Inserting creates a cycle exactly when
+// the inserted value can reach the container again: the same map or builder, or a slice over the same
+// backing array that covers one of the written slots, since appending into spare capacity writes into
+// every slice sharing that array.
+type cycleTarget struct {
+	mapPtr  uintptr
+	builder *ComponentBuilder
+	arrPtr  uintptr
+	minIdx  int
 }
 
-func (c *cyclicValueDetector) Check(v reflect.Value) error {
+func mapTarget(m any) cycleTarget {
+	return cycleTarget{mapPtr: reflect.ValueOf(m).Pointer()}
+}
+
+func sliceTarget(s reflect.Value, firstWritten int) cycleTarget {
+	return cycleTarget{arrPtr: s.Pointer(), minIdx: firstWritten}
+}
+
+func builderTarget(b *ComponentBuilder, firstWritten int) cycleTarget {
+	return cycleTarget{builder: b, arrPtr: reflect.ValueOf(b.Values).Pointer(), minIdx: firstWritten}
+}
+
+// insertCycleChecker walks inserted values once each, remembering every container it has walked so a
+// heavily aliased value stays linear. Values that were already in the receiver aren't walked again, so
+// building a large slice or dict one element at a time costs only the elements added.
+type insertCycleChecker struct {
+	target   *cycleTarget
+	done     map[any]struct{}
+	steps    int
+	maxSteps int
+}
+
+var (
+	errCycle        = errors.New("encountered a cycle: a value can't contain itself")
+	errTooManySteps = errors.New("value is too large to check")
+)
+
+func canHoldContainer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Interface, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
+		return true
+	}
+	return false
+}
+
+func (c *insertCycleChecker) walk(v reflect.Value) error {
+	c.steps++
+	if c.maxSteps > 0 && c.steps > c.maxSteps {
+		return errTooManySteps
+	}
+
+	if v.IsValid() && v.CanInterface() {
+		if builder, ok := v.Interface().(*ComponentBuilder); ok && builder != nil {
+			if c.target != nil && c.target.builder == builder {
+				return errCycle
+			}
+			return c.once(builder, func() error {
+				return c.walk(reflect.ValueOf(builder.Values))
+			})
+		}
+	}
+
 	v, _ = indirect(v)
 	switch v.Kind() {
 	case reflect.Map:
-		if c.ptrLevel++; c.ptrLevel > startDetectingCyclesAfter {
-			ptr := v.Pointer()
-			if _, ok := c.ptrSeen[ptr]; ok {
-				return fmt.Errorf("encountered a cycle via %s", v.Type())
-			}
-			c.ptrSeen[ptr] = struct{}{}
+		if c.target != nil && c.target.mapPtr != 0 && v.Pointer() == c.target.mapPtr {
+			return errCycle
 		}
-
-		it := v.MapRange()
-		for it.Next() {
-			if err := c.Check(it.Value()); err != nil {
-				return err
-			}
+		checkKeys := canHoldContainer(v.Type().Key())
+		if v.Len() == 0 || !checkKeys && !canHoldContainer(v.Type().Elem()) {
+			return nil
 		}
-		c.ptrLevel--
-		return nil
-	case reflect.Array, reflect.Slice:
-		if c.ptrLevel++; c.ptrLevel > startDetectingCyclesAfter {
-			ptr := struct {
-				ptr uintptr
-				len int
-			}{v.Pointer(), v.Len()}
-			if _, ok := c.ptrSeen[ptr]; ok {
-				return fmt.Errorf("encountered a cycle via %s", v.Type())
+		return c.once(v.Pointer(), func() error {
+			it := v.MapRange()
+			for it.Next() {
+				if checkKeys {
+					if err := c.walk(it.Key()); err != nil {
+						return err
+					}
+				}
+				if err := c.walk(it.Value()); err != nil {
+					return err
+				}
 			}
-			c.ptrSeen[ptr] = struct{}{}
+			return nil
+		})
+	case reflect.Slice:
+		if c.target != nil && c.target.arrPtr != 0 && v.Len() > 0 && v.Pointer() == c.target.arrPtr && v.Len() > c.target.minIdx {
+			return errCycle
 		}
-
-		for i := 0; i < v.Len(); i++ {
-			elem := v.Index(i)
-			if err := c.Check(elem); err != nil {
-				return err
-			}
+		if v.Len() == 0 || !canHoldContainer(v.Type().Elem()) {
+			return nil
 		}
-		c.ptrLevel--
-		return nil
-	default:
-		return nil
+		return c.once(sliceIdentity{v.Pointer(), v.Len()}, func() error {
+			return c.walkElems(v)
+		})
+	case reflect.Array:
+		if !canHoldContainer(v.Type().Elem()) {
+			return nil
+		}
+		return c.walkElems(v)
 	}
+	return nil
 }
 
+type sliceIdentity struct {
+	ptr uintptr
+	len int
+}
+
+func (c *insertCycleChecker) walkElems(v reflect.Value) error {
+	for i := 0; i < v.Len(); i++ {
+		if err := c.walk(v.Index(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *insertCycleChecker) once(key any, walk func() error) error {
+	if _, ok := c.done[key]; ok {
+		return nil
+	}
+	c.done[key] = struct{}{}
+	return walk()
+}
+
+// checkInsertCycle reports whether inserting values into target would make it contain itself.
+func checkInsertCycle(target cycleTarget, values ...any) error {
+	c := &insertCycleChecker{target: &target, done: make(map[any]struct{})}
+	for _, v := range values {
+		if !isContainer(v) {
+			continue
+		}
+		if err := c.walk(reflect.ValueOf(v)); err != nil {
+			return template.UncatchableError(err)
+		}
+	}
+	return nil
+}
+
+// countWalkSteps is the work checkInsertCycle does for values, stopping at limit.
+func countWalkSteps(limit int, values ...reflect.Value) int {
+	c := &insertCycleChecker{done: make(map[any]struct{}), maxSteps: limit}
+	for _, v := range values {
+		if c.walk(v) != nil {
+			break
+		}
+	}
+	return c.steps
+}
+
+// detectCyclicValue walks all of v looking for a container that contains itself. Only needed where an
+// edit can land anywhere inside a value, so the inserted value can't be checked against one receiver.
 func detectCyclicValue(v any) error {
-	c := &cyclicValueDetector{ptrSeen: make(map[any]struct{})}
-	return c.Check(reflect.ValueOf(v))
+	inProgress := make(map[any]struct{})
+	done := make(map[any]struct{})
+
+	var check func(v reflect.Value) error
+	visit := func(key any, walk func() error) error {
+		if _, ok := done[key]; ok {
+			return nil
+		}
+		if _, ok := inProgress[key]; ok {
+			return errCycle
+		}
+		inProgress[key] = struct{}{}
+		err := walk()
+		delete(inProgress, key)
+		if err == nil {
+			done[key] = struct{}{}
+		}
+		return err
+	}
+	elems := func(v reflect.Value) error {
+		for i := 0; i < v.Len(); i++ {
+			if err := check(v.Index(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	check = func(v reflect.Value) error {
+		if v.IsValid() && v.CanInterface() {
+			if builder, ok := v.Interface().(*ComponentBuilder); ok && builder != nil {
+				return visit(builder, func() error { return check(reflect.ValueOf(builder.Values)) })
+			}
+		}
+		v, _ = indirect(v)
+		switch v.Kind() {
+		case reflect.Map:
+			checkKeys := canHoldContainer(v.Type().Key())
+			if v.Len() == 0 || !checkKeys && !canHoldContainer(v.Type().Elem()) {
+				return nil
+			}
+			return visit(v.Pointer(), func() error {
+				it := v.MapRange()
+				for it.Next() {
+					if checkKeys {
+						if err := check(it.Key()); err != nil {
+							return err
+						}
+					}
+					if err := check(it.Value()); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		case reflect.Slice:
+			if v.Len() == 0 || !canHoldContainer(v.Type().Elem()) {
+				return nil
+			}
+			return visit(sliceIdentity{v.Pointer(), v.Len()}, func() error { return elems(v) })
+		case reflect.Array:
+			if !canHoldContainer(v.Type().Elem()) {
+				return nil
+			}
+			return elems(v)
+		}
+		return nil
+	}
+	return check(reflect.ValueOf(v))
 }
 
 type Dict map[any]any
@@ -1136,11 +1345,21 @@ func (d Dict) Set(key any, value any) (string, error) {
 		return "", errors.New("key cannot be nil")
 	}
 	d[key] = value
-	if isContainer(value) {
-		if err := detectCyclicValue(d); err != nil {
-			return "", template.UncatchableError(err)
+	if err := checkInsertCycle(mapTarget(d), key, value); err != nil {
+		delete(d, key)
+		return "", err
+	}
+	return "", nil
+}
+
+func (d Dict) Merge(d2 Dict) (string, error) {
+	target := mapTarget(d)
+	for k, v := range d2 {
+		if err := checkInsertCycle(target, k, v); err != nil {
+			return "", err
 		}
 	}
+	maps.Copy(d, d2)
 	return "", nil
 }
 
@@ -1192,12 +1411,10 @@ func (d Dict) MarshalJSON() ([]byte, error) {
 type SDict map[string]any
 
 func (d SDict) Set(key string, value any) (string, error) {
-	d[key] = value
-	if isContainer(value) {
-		if err := detectCyclicValue(d); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(mapTarget(d), value); err != nil {
+		return "", err
 	}
+	d[key] = value
 	return "", nil
 }
 
@@ -1208,6 +1425,17 @@ func (d SDict) Get(key string) any {
 func (d SDict) Del(key string) string {
 	delete(d, key)
 	return ""
+}
+
+func (d SDict) Merge(d2 SDict) (string, error) {
+	target := mapTarget(d)
+	for _, v := range d2 {
+		if err := checkInsertCycle(target, v); err != nil {
+			return "", err
+		}
+	}
+	maps.Copy(d, d2)
+	return "", nil
 }
 
 func (d SDict) HasKey(k string) (ok bool) {
@@ -1229,10 +1457,8 @@ func (s Slice) Append(item any) (any, error) {
 		result = reflect.Append(reflect.ValueOf(&s).Elem(), reflect.ValueOf(item))
 	}
 
-	if isContainer(item) {
-		if err := detectCyclicValue(result.Interface()); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(sliceTarget(result, len(s)), item); err != nil {
+		return "", err
 	}
 	return result.Interface(), nil
 }
@@ -1242,11 +1468,11 @@ func (s Slice) Set(index int, item any) (string, error) {
 		return "", errors.New("Index out of bounds")
 	}
 
+	previous := s[index]
 	s[index] = item
-	if isContainer(item) {
-		if err := detectCyclicValue(s); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(sliceTarget(reflect.ValueOf(s), index), item); err != nil {
+		s[index] = previous
+		return "", err
 	}
 	return "", nil
 }
@@ -1265,22 +1491,18 @@ func (s Slice) AppendSlice(slice any) (any, error) {
 	}
 
 	result := reflect.ValueOf(&s).Elem()
-	containsContainer := false
+	added := make([]any, 0, val.Len())
 	for i := 0; i < val.Len(); i++ {
 		elem := val.Index(i).Interface()
 		if elem == nil {
 			result = reflect.Append(result, reflect.Zero(reflect.TypeFor[any]()))
 		} else {
 			result = reflect.Append(result, reflect.ValueOf(elem))
-			if !containsContainer && isContainer(elem) {
-				containsContainer = true
-			}
+			added = append(added, elem)
 		}
 	}
-	if containsContainer {
-		if err := detectCyclicValue(result.Interface()); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(sliceTarget(result, len(s)), added...); err != nil {
+		return "", err
 	}
 	return result.Interface(), nil
 }
@@ -1410,10 +1632,10 @@ func (s *ComponentBuilder) Add(key string, value any) (any, error) {
 	s.Components = append(s.Components, key)
 	s.Values = append(s.Values, value)
 
-	if isContainer(value) {
-		if err := detectCyclicValue(s.Values); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(builderTarget(s, len(s.Values)-1), value); err != nil {
+		s.Components = s.Components[:len(s.Components)-1]
+		s.Values = s.Values[:len(s.Values)-1]
+		return "", err
 	}
 	return "", nil
 }
@@ -1432,8 +1654,9 @@ func (s *ComponentBuilder) AddSlice(key string, slice any) (any, error) {
 		return nil, errors.New("resulting slice exceeds slice size limit")
 	}
 
+	firstNew := len(s.Values)
 	result := reflect.ValueOf(&s.Values).Elem()
-	containsContainer := false
+	added := make([]any, 0, val.Len())
 	for i := 0; i < val.Len(); i++ {
 		s.Components = append(s.Components, key)
 		elem := val.Index(i).Interface()
@@ -1441,17 +1664,15 @@ func (s *ComponentBuilder) AddSlice(key string, slice any) (any, error) {
 			result = reflect.Append(result, reflect.Zero(reflect.TypeFor[any]()))
 		} else {
 			result = reflect.Append(result, reflect.ValueOf(elem))
-			if !containsContainer && isContainer(elem) {
-				containsContainer = true
-			}
+			added = append(added, elem)
 		}
 	}
 	s.Values = result.Interface().([]any)
 
-	if containsContainer {
-		if err := detectCyclicValue(s.Values); err != nil {
-			return "", template.UncatchableError(err)
-		}
+	if err := checkInsertCycle(builderTarget(s, firstNew), added...); err != nil {
+		s.Components = s.Components[:firstNew]
+		s.Values = s.Values[:firstNew]
+		return "", err
 	}
 
 	return "", nil
@@ -1462,16 +1683,10 @@ func (s *ComponentBuilder) Merge(toMerge *ComponentBuilder) (any, error) {
 		return nil, errors.New("resulting slice exceeds slice size limit")
 	}
 
-	containsContainer := false
-	for i, k := range toMerge.Components {
-		s.Add(k, toMerge.Values[i])
-		if !containsContainer && isContainer(toMerge.Values[i]) {
-			containsContainer = true
-		}
-	}
-	if containsContainer {
-		if err := detectCyclicValue(s.Values); err != nil {
-			return "", template.UncatchableError(err)
+	components, values := toMerge.Components, toMerge.Values
+	for i, k := range components {
+		if _, err := s.Add(k, values[i]); err != nil {
+			return "", err
 		}
 	}
 
@@ -1485,6 +1700,27 @@ func (s *ComponentBuilder) Get(key string) (result []any) {
 		}
 	}
 	return
+}
+
+func (s *ComponentBuilder) Set(customID string, component any) (string, error) {
+	if component == nil {
+		return "", errors.New("no component provided")
+	}
+
+	if err := s.editByCustomID(customID, &componentEdit{replacement: component}); err != nil {
+		return "", err
+	}
+
+	if isContainer(component) {
+		if err := detectCyclicValue(s.Values); err != nil {
+			return "", template.UncatchableError(err)
+		}
+	}
+	return "", nil
+}
+
+func (s *ComponentBuilder) Del(customID string) (string, error) {
+	return "", s.editByCustomID(customID, &componentEdit{})
 }
 
 func (s *ComponentBuilder) ToComplexMessage() (*discordgo.MessageSend, error) {
@@ -1554,66 +1790,6 @@ func (s *ComponentBuilder) ToComplexMessage() (*discordgo.MessageSend, error) {
 	return msg, nil
 }
 
-func (s *ComponentBuilder) ToComplexMessageEdit() (*discordgo.MessageEdit, error) {
-	empty := ""
-	msg := &discordgo.MessageEdit{
-		AllowedMentions: discordgo.AllowedMentions{Parse: []discordgo.AllowedMentionType{discordgo.AllowedMentionTypeUsers}},
-		Flags:           discordgo.MessageFlagsIsComponentsV2,
-		Content:         &empty,
-		Embeds:          []*discordgo.MessageEmbed{},
-	}
-
-	componentArgs := &ComponentBuilder{}
-	for i, key := range s.Components {
-		val := s.Values[i]
-
-		switch strings.ToLower(key) {
-		case "allowed_mentions":
-			if val == nil {
-				msg.AllowedMentions = discordgo.AllowedMentions{}
-				continue
-			}
-			parsed, err := parseAllowedMentions(val)
-			if err != nil {
-				return nil, err
-			}
-			msg.AllowedMentions = *parsed
-		case "silent":
-			if val == nil || val == false {
-				continue
-			}
-			msg.Flags |= discordgo.MessageFlagsSuppressNotifications
-		case "ephemeral":
-			if val == nil || val == false {
-				continue
-			}
-			msg.Flags |= discordgo.MessageFlagsEphemeral
-		case "suppress_embeds":
-			if val == nil || val == false {
-				continue
-			}
-			msg.Flags |= discordgo.MessageFlagsSuppressEmbeds
-		default:
-			componentArgs.Add(key, val)
-		}
-	}
-
-	if len(componentArgs.Components) > 0 {
-		components, err := CreateComponentArray(nil, componentArgs)
-		if err != nil {
-			return nil, err
-		}
-
-		err = validateTopLevelComponentsCustomIDs(components, nil)
-		if err != nil {
-			return nil, err
-		}
-
-		msg.Components = components
-	}
-	return msg, nil
-}
-
 func withOutputLimit(f func(...any) string, limit int) func(...any) (string, error) {
 	return func(args ...any) (string, error) {
 		if exceedsSerializedSize(sizeModeFormat, limit, args...) {
@@ -1627,9 +1803,80 @@ func withOutputLimit(f func(...any) string, limit int) func(...any) (string, err
 	}
 }
 
+// formatPadding sums the widths and precisions in a printf format, which fmt pads the output to
+// however small the arguments are.
+func formatPadding(format string, args []any) int {
+	starValue := 0
+	for _, arg := range args {
+		rv := reflect.ValueOf(arg)
+		var n int64
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			n = rv.Int()
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			n = int64(min(rv.Uint(), math.MaxInt32))
+		default:
+			continue
+		}
+		if n < 0 {
+			n = -n
+		}
+		starValue = max(starValue, int(min(n, math.MaxInt32)))
+	}
+
+	skipArgIndex := func(i int) int {
+		if i < len(format) && format[i] == '[' {
+			if end := strings.IndexByte(format[i:], ']'); end >= 0 {
+				return i + end + 1
+			}
+		}
+		return i
+	}
+	readNumber := func(i int) (int, int) {
+		n := 0
+		for ; i < len(format) && format[i] >= '0' && format[i] <= '9'; i++ {
+			n = min(n*10+int(format[i]-'0'), math.MaxInt32)
+		}
+		return n, i
+	}
+
+	total := 0
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			continue
+		}
+		i++
+		for i < len(format) && strings.IndexByte("+-# 0", format[i]) >= 0 {
+			i++
+		}
+
+		for part := 0; part < 2; part++ {
+			i = skipArgIndex(i)
+			if i < len(format) && format[i] == '*' {
+				total += starValue
+				i++
+			} else {
+				var n int
+				n, i = readNumber(i)
+				total += n
+			}
+			i = skipArgIndex(i)
+			if part == 1 || i >= len(format) || format[i] != '.' {
+				break
+			}
+			i++
+		}
+	}
+	return total
+}
+
 func withOutputLimitF(f func(string, ...any) string, limit int) func(string, ...any) (string, error) {
 	return func(format string, args ...any) (string, error) {
-		if exceedsSerializedSize(sizeModeFormat, limit-len(format), args...) {
+		budget := limit - len(format)
+		if padding := formatPadding(format, args); padding > 0 {
+			budget -= padding * formatLeaves(budget/padding, args...)
+		}
+		if budget < 0 || exceedsSerializedSize(sizeModeFormat, budget, args...) {
 			return "", fmt.Errorf("string grew too long (max %d)", limit)
 		}
 		out := f(format, args...)

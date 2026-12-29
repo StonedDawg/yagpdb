@@ -723,6 +723,10 @@ func (gf *GiveRoleEffect) IsRoleEffect() bool {
 func (gf *GiveRoleEffect) Apply(ctxData *TriggeredRuleData, settings any) error {
 	settingsCast := settings.(*GiveRoleEffectData)
 
+	if ctxData.MS.Member != nil && slices.Contains(ctxData.MS.Member.Roles, settingsCast.Role) {
+		return nil
+	}
+
 	err := common.AddRoleDS(ctxData.MS, settingsCast.Role)
 	if err != nil {
 		if code, _ := common.DiscordError(err); code != 0 {
@@ -733,7 +737,7 @@ func (gf *GiveRoleEffect) Apply(ctxData *TriggeredRuleData, settings any) error 
 	}
 
 	if settingsCast.Duration > 0 {
-		err := scheduledevents2.ScheduleRemoveRole(context.Background(), ctxData.GS.ID, ctxData.MS.User.ID, settingsCast.Role, time.Now().Add(time.Second*time.Duration(settingsCast.Duration)))
+		err := scheduledevents2.ScheduleRemoveRole(context.Background(), ctxData.GS.ID, ctxData.MS.User.ID, settingsCast.Role, scheduledevents2.After(int64(settingsCast.Duration), time.Second))
 		if err != nil {
 			return err
 		}
@@ -806,7 +810,7 @@ func (rf *RemoveRoleEffect) Apply(ctxData *TriggeredRuleData, settings any) erro
 	}
 
 	if settingsCast.Duration > 0 {
-		err := scheduledevents2.ScheduleAddRole(context.Background(), ctxData.GS.ID, ctxData.MS.User.ID, settingsCast.Role, time.Now().Add(time.Second*time.Duration(settingsCast.Duration)))
+		err := scheduledevents2.ScheduleAddRole(context.Background(), ctxData.GS.ID, ctxData.MS.User.ID, settingsCast.Role, scheduledevents2.After(int64(settingsCast.Duration), time.Second))
 		if err != nil {
 			return err
 		}
@@ -821,7 +825,7 @@ type SendChannelMessageEffectData struct {
 	CustomReason string `valid:",0,280,trimspace"`
 	Duration     int    `valid:",0,3600,trimspace"`
 	PingUser     bool
-	LogChannel   int64
+	LogChannel   int64 `valid:"channel,true"`
 }
 
 type SendChannelMessageEffect struct{}
@@ -914,6 +918,10 @@ func (send *SendChannelMessageEffect) Apply(ctxData *TriggeredRuleData, settings
 		logChannel = ctxData.CS.ID
 	}
 
+	if ctxData.GS.GetChannelOrThread(logChannel) == nil {
+		return nil
+	}
+
 	message, err := common.BotSession.ChannelMessageSendComplex(logChannel, msgSend)
 	if err != nil {
 		logger.WithError(err).Error("Failed to send message for AutomodV2")
@@ -933,7 +941,7 @@ func (send *SendChannelMessageEffect) MergeDuplicates(data []any) any {
 
 type SendModeratorAlertMessageData struct {
 	CustomMessage string `valid:",0,280,trimspace"`
-	LogChannel    int64
+	LogChannel    int64  `valid:"channel,true"`
 }
 
 type SendModeratorAlertMessageEffect struct{}
@@ -1032,6 +1040,10 @@ func (send *SendModeratorAlertMessageEffect) Apply(ctxData *TriggeredRuleData, s
 		logChannel = settingsCast.LogChannel
 	} else {
 		logChannel = ctxData.CS.ID
+	}
+
+	if ctxData.GS.GetChannelOrThread(logChannel) == nil {
+		return nil
 	}
 
 	_, err := common.BotSession.ChannelMessageSendComplex(logChannel, msgSend)
@@ -1137,7 +1149,7 @@ func (slow *EnableChannelSlowmodeEffect) Apply(ctxData *TriggeredRuleData, setti
 	}
 
 	// add the scheduled event for it
-	err = scheduledevents2.ScheduleEvent("amod2_reset_channel_ratelimit", ctxData.GS.ID, time.Now().Add(time.Second*time.Duration(s.Duration)), &ResetChannelRatelimitData{
+	err = scheduledevents2.ScheduleEvent("amod2_reset_channel_ratelimit", ctxData.GS.ID, scheduledevents2.After(int64(s.Duration), time.Second), &ResetChannelRatelimitData{
 		ChannelID: ctxData.CS.ID,
 	})
 

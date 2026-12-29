@@ -7,6 +7,7 @@ import (
 
 	"github.com/botlabs-gg/yagpdb/v2/analytics"
 	"github.com/botlabs-gg/yagpdb/v2/bot"
+	"github.com/botlabs-gg/yagpdb/v2/common/cplogs"
 	"github.com/botlabs-gg/yagpdb/v2/common/mqueue"
 	"github.com/botlabs-gg/yagpdb/v2/common/pubsub"
 	"github.com/botlabs-gg/yagpdb/v2/common/templates"
@@ -25,6 +26,10 @@ type CustomTwitchAnnouncement struct {
 	Stream       helix.Stream                     `json:"stream"`
 	IsLive       bool                             `json:"is_live"`
 	VODUrl       string                           `json:"vod_url"`
+
+	// set for a test from the control panel, which runs Message instead of the saved announcement
+	IsTest  bool   `json:"is_test"`
+	Message string `json:"message"`
 }
 
 func (p *Plugin) BotInit() {
@@ -47,11 +52,13 @@ func (p *Plugin) OnRemovedPremiumGuild(guildID int64) error {
 
 	// 1. Disable Custom Announcements (Premium Only)
 	announcement, err := models.FindTwitchAnnouncementG(ctx, guildID)
-	if err == nil {
+	if err == nil && announcement.Enabled {
 		announcement.Enabled = false
 		_, err = announcement.UpdateG(ctx, boil.Whitelist("enabled"))
 		if err != nil {
 			logger.WithError(err).WithField("guild", guildID).Error("failed disabling custom twitch announcement")
+		} else {
+			cplogs.AddBotEntry(guildID, panelLogKeyDisabledAnnouncement)
 		}
 	}
 
@@ -71,12 +78,18 @@ func (p *Plugin) OnRemovedPremiumGuild(guildID int64) error {
 	if len(subs) > GuildMaxEnabledFeeds {
 		// Disable excess feeds
 		excessSubs := subs[GuildMaxEnabledFeeds:]
+		disabled := 0
 		for _, sub := range excessSubs {
 			sub.Enabled = false
 			_, err := sub.UpdateG(ctx, boil.Whitelist("enabled"))
 			if err != nil {
 				logger.WithError(err).WithField("guild", guildID).WithField("sub_id", sub.ID).Error("failed disabling excess twitch subscription")
+				continue
 			}
+			disabled++
+		}
+		if disabled > 0 {
+			cplogs.AddBotEntry(guildID, panelLogKeyDisabledExcessFeeds, cplogs.IntParam(int64(disabled)))
 		}
 	}
 
@@ -103,16 +116,18 @@ func (p *Plugin) handleCustomAnnouncement(notif *CustomTwitchAnnouncement) {
 		return
 	}
 
-	announcement, err := models.FindTwitchAnnouncementG(context.Background(), guildID)
-	if err != nil {
-		return
-	}
-
-	if !announcement.Enabled {
-		return
+	message := notif.Message
+	if !notif.IsTest {
+		announcement, err := models.FindTwitchAnnouncementG(context.Background(), guildID)
+		if err != nil || !announcement.Enabled {
+			return
+		}
+		message = announcement.Message
 	}
 
 	ctx := templates.NewContext(guildState, channelState, nil)
+	ctx.Data["IsTest"] = notif.IsTest
+	ctx.Data["Mentions"] = feeds.Mentions(sub.MentionEveryone, sub.MentionRoles)
 
 	ctx.Data["URL"] = "https://twitch.tv/" + stream.UserLogin
 	ctx.Data["User"] = stream.UserName
@@ -127,9 +142,17 @@ func (p *Plugin) handleCustomAnnouncement(notif *CustomTwitchAnnouncement) {
 		ctx.Data["Status"] = "offline"
 	}
 
-	content, err := ctx.Execute(announcement.Message)
+	content, err := ctx.Execute(message)
 	if err != nil {
 		logger.WithError(err).WithField("guild", guildID).Errorf("custom announcement parsing failed")
+		if notif.IsTest {
+			templates.SendTestFailure(channelID, "custom Twitch announcement", err)
+		}
+		return
+	}
+
+	if notif.IsTest {
+		templates.SendTestOutput(channelID, "custom Twitch announcement", content)
 		return
 	}
 

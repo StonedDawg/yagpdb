@@ -11,6 +11,7 @@
 package discordgo
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -675,6 +676,9 @@ type GatewayConnection struct {
 
 	decodedBuffer bytes.Buffer
 
+	// once a decode fails the zlib stream can't be trusted anymore, so nothing else is decoded until the reconnect
+	decodeFailed bool
+
 	// so we dont need to re-allocate a event on each event
 	event *Event
 }
@@ -930,6 +934,7 @@ func (g *GatewayConnection) open(sessionID string, sequence int64, resumeGateway
 	}
 
 	var conn net.Conn
+	var handshakeReader *bufio.Reader
 	var err error
 
 	for {
@@ -940,7 +945,7 @@ func (g *GatewayConnection) open(sessionID string, sequence int64, resumeGateway
 		}
 		g.log(LogInformational, "Dialing gateway websocket: %s", gatewayUrl)
 		dialCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		conn, _, _, err = ws.Dial(dialCtx, gatewayUrl+"?v="+APIVersion+"&encoding=json&compress=zlib-stream")
+		conn, handshakeReader, _, err = ws.Dial(dialCtx, gatewayUrl+"?v="+APIVersion+"&encoding=json&compress=zlib-stream")
 		cancel()
 		if err != nil {
 			if conn != nil {
@@ -959,7 +964,7 @@ func (g *GatewayConnection) open(sessionID string, sequence int64, resumeGateway
 
 	g.conn = conn
 	g.opened = true
-	g.wsReader = wsutil.NewClientSideReader(conn)
+	g.wsReader = newGatewayFrameReader(conn, handshakeReader)
 
 	err = g.startWorkers()
 	if err != nil {
@@ -992,10 +997,13 @@ func (g *GatewayConnection) startWorkers() error {
 		receivedAck: true,
 		sequence:    new(int64),
 		onNoAck: func() {
-			if g.conn == nil {
+			g.mu.Lock()
+			conn := g.conn
+			g.mu.Unlock()
+			if conn == nil {
 				return
 			}
-			g.log(LogError, "No heartbeat ack received since sending last heartbeast, reconnecting... ip: %s", g.conn.RemoteAddr().String())
+			g.log(LogError, "No heartbeat ack received since sending last heartbeast, reconnecting... ip: %s", conn.RemoteAddr().String())
 			err := g.ReconnectUnlessClosed(false)
 			if err != nil {
 				g.log(LogError, "Failed reconnecting to the gateway: %v", err)
@@ -1009,6 +1017,15 @@ func (g *GatewayConnection) startWorkers() error {
 	g.workersRunning = true
 
 	return nil
+}
+
+// newGatewayFrameReader reads from the handshake reader when ws.Dial returned one, since it holds
+// frames that discord sent along with the handshake response
+func newGatewayFrameReader(conn net.Conn, handshakeReader *bufio.Reader) *wsutil.Reader {
+	if handshakeReader != nil {
+		return wsutil.NewClientSideReader(handshakeReader)
+	}
+	return wsutil.NewClientSideReader(conn)
 }
 
 // reader reads incmoing messages from the gateway
@@ -1094,8 +1111,8 @@ func (g *GatewayConnection) handleReadFrame(header ws.Header) {
 		return
 	}
 
-	// Package is not long enough to keep the end of message suffix, so we need to wait for more data
-	if header.Length < 4 {
+	// a message can end with a frame shorter than the suffix, so check the whole message
+	if g.readMessageBuffer.Len() < 4 {
 		return
 	}
 
@@ -1159,6 +1176,10 @@ func (g *GatewayConnection) handleCloseFrame(data []byte) {
 // handleReadMessage is called when we have received a full message
 // it decodes the message into an event using a shared zlib context
 func (g *GatewayConnection) handleReadMessage() {
+	if g.decodeFailed {
+		g.readMessageBuffer.Reset()
+		return
+	}
 
 	readLen := g.readMessageBuffer.Len()
 
@@ -1184,6 +1205,7 @@ func (g *GatewayConnection) handleReadMessage() {
 	g.jsonDecoder.Reset()
 	// g.log(LogInformational, "%s", g.decodedBuffer.String())
 	if err != nil {
+		g.decodeFailed = true
 		go g.onError(err, "failed decoding incoming gateway event: %s", g.decodedBuffer.String())
 		return
 	}
@@ -1193,11 +1215,28 @@ func (g *GatewayConnection) handleReadMessage() {
 		g.jsonDecoder = gojay.NewDecoder(g.teeReader)
 	}
 
-	if readLen < MaxIntermediaryBuffersSize {
+	// zlib can return the end of a message before consuming the trailing sync flush bytes,
+	// dropping those would desync the stream
+	if readLen < MaxIntermediaryBuffersSize && g.readMessageBuffer.Len() == 0 {
 		maybeThrowawayBytesBuf(g.readMessageBuffer, MaxIntermediaryBuffersSize)
 	}
 
-	g.handleEvent(g.event)
+	g.handleEventRecovered(g.event)
+}
+
+// handleEventRecovered keeps a panic in decoding or in an event handler from killing the reader goroutine and
+// with it the whole process. The second pass decoders may have stopped mid value, so they're rebuilt.
+func (g *GatewayConnection) handleEventRecovered(event *Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			g.log(LogError, "recovered from panic handling event (%d, %q): %v\n%s", event.Operation, event.Type, r, debug.Stack())
+			g.secondPassBuf.Reset()
+			g.secondPassJsonDecoder = json.NewDecoder(g.secondPassBuf)
+			g.secondPassGojayDecoder = gojay.NewDecoder(g.secondPassBuf)
+		}
+	}()
+
+	g.handleEvent(event)
 }
 
 // handleEvent handles a event received from the reader
@@ -1335,7 +1374,11 @@ func (g *GatewayConnection) handleReady(r *Ready) {
 	}
 	g.mu.Unlock()
 
-	g.writer.readyRecv <- true
+	select {
+	case g.writer.readyRecv <- true:
+	case <-g.writer.done:
+	case <-g.stopWorkers:
+	}
 
 	g.manager.SetSessionInfo(r.SessionID, 0, r.ResumeGatewayUrl)
 }

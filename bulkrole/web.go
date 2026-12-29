@@ -1,6 +1,7 @@
 package bulkrole
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"html"
@@ -31,6 +32,14 @@ var PageHTML string
 
 type Form struct {
 	BulkRoleConfig `valid:"traverse"`
+}
+
+func (f *Form) SavedRoles(ctx context.Context, guildID int64) ([]int64, error) {
+	conf, err := GetBulkRoleConfig(guildID)
+	if err != nil {
+		return nil, err
+	}
+	return []int64{conf.TargetRole}, nil
 }
 
 var (
@@ -76,8 +85,8 @@ var (
 func getExcludedRoleIDs(guildID int64) []int64 {
 	var excluded []int64
 
-	if autoroleConfig, err := autorole.GetAutoroleConfig(guildID); err == nil && autoroleConfig.Role != 0 {
-		excluded = append(excluded, autoroleConfig.Role)
+	if autoroleConfig, err := autorole.GetAutoroleConfig(guildID); err == nil {
+		excluded = append(excluded, autoroleConfig.AllRoles()...)
 	}
 
 	if modConfig, err := moderation.FetchConfig(guildID); err == nil && modConfig.MuteRole != 0 {
@@ -314,13 +323,13 @@ func (p *Plugin) LoadServerHomeWidget(w http.ResponseWriter, r *http.Request) (w
 	notificationStatus := "disabled"
 	if general.NotificationChannel != 0 {
 		if channel := ag.GetChannel(general.NotificationChannel); channel != nil {
-			notificationStatus = "#" + channel.Name
+			notificationStatus = "#" + html.EscapeString(channel.Name)
 		} else {
 			notificationStatus = "invalid channel"
 		}
 	}
 
-	templateData["WidgetBody"] = template.HTML(fmt.Sprintf(format, enabledDisabled, targetRole, general.Operation, notificationStatus))
+	templateData["WidgetBody"] = template.HTML(fmt.Sprintf(format, enabledDisabled, targetRole, html.EscapeString(general.Operation), notificationStatus))
 
 	return templateData, nil
 }

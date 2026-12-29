@@ -3,6 +3,7 @@ package automod
 import (
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/botlabs-gg/yagpdb/v2/automod/models"
 	"github.com/botlabs-gg/yagpdb/v2/lib/discordgo"
@@ -181,6 +182,8 @@ type TriggeredRuleData struct {
 	// not present when checking conditions
 	TriggeredRules    []*ParsedRule
 	ActivatedTriggers []*ParsedPart
+	// TriggerDetails holds what each activated trigger matched, keyed by rule id
+	TriggerDetails map[int64]string
 
 	// Optional data that may not be present
 	CS                     *dstate.ChannelState
@@ -188,6 +191,9 @@ type TriggeredRuleData struct {
 	StrippedMessageContent string // message content stripped of markdown
 
 	RecursionCounter int
+
+	// RoleEffectsApplied is shared by every ruleset an event triggers, so the role effect limit covers the whole event
+	RoleEffectsApplied *atomic.Int32
 
 	// Gets added to when we recurse using +violation
 	PreviousReasons []string
@@ -219,7 +225,12 @@ func (t *TriggeredRuleData) ConstructReason(includePrevious bool) string {
 			if p.RuleModel.RuleID == t.CurrentRule.Model.ID {
 				builder.WriteString(" (`")
 				builder.WriteString(p.Part.Name())
-				builder.WriteString("`)")
+				builder.WriteString("`")
+				if detail := t.TriggerDetails[t.CurrentRule.Model.ID]; detail != "" {
+					builder.WriteString(": ")
+					builder.WriteString(detail)
+				}
+				builder.WriteString(")")
 				break
 			}
 		}
@@ -232,6 +243,9 @@ type TriggerContext struct {
 	GS   *dstate.GuildSet
 	MS   *dstate.MemberState
 	Data any
+
+	// Detail is set by a trigger to describe what it matched, shown in the punishment reason
+	Detail string
 }
 
 // MessageCondition is a active condition that needs to run on a message

@@ -9,9 +9,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/botlabs-gg/yagpdb/v2/common"
 	"github.com/botlabs-gg/yagpdb/v2/common/cplogs"
+	"github.com/botlabs-gg/yagpdb/v2/common/pubsub"
+	"github.com/botlabs-gg/yagpdb/v2/common/templates"
 	"github.com/botlabs-gg/yagpdb/v2/lib/discordgo"
 	"github.com/botlabs-gg/yagpdb/v2/premium"
 	"github.com/botlabs-gg/yagpdb/v2/twitch/models"
@@ -38,7 +41,7 @@ type TwitchFeedForm struct {
 	TwitchUsername  string
 	DiscordChannel  int64 `valid:"channel,false"`
 	MentionEveryone bool
-	MentionRoles    []int64
+	MentionRoles    []int64 `valid:"role"`
 	PublishVOD      bool
 	Enabled         bool
 }
@@ -46,6 +49,12 @@ type TwitchFeedForm struct {
 type TwitchAnnouncementForm struct {
 	Message string `json:"message" valid:"template,5000"`
 	Enabled bool
+}
+
+type TwitchAnnouncementTestForm struct {
+	Message     string `valid:"template,5000"`
+	TestFeed    int
+	TestOffline bool
 }
 
 type ContextKey int
@@ -81,6 +90,7 @@ func (p *Plugin) InitWeb() {
 	mux.Handle(pat.Post(""), addHandler)
 	mux.Handle(pat.Post("/"), addHandler)
 	mux.Handle(pat.Post("/announcement"), web.ControllerPostHandler(p.HandleTwitchAnnouncement, mainGetHandler, TwitchAnnouncementForm{}))
+	mux.Handle(pat.Post("/announcement/test"), web.ControllerPostHandler(p.HandleTwitchAnnouncementTest, mainGetHandler, TwitchAnnouncementTestForm{}))
 	mux.Handle(pat.Post("/:item/update"), web.ControllerPostHandler(BaseEditHandler(p.HandleEdit), mainGetHandler, TwitchFeedForm{}))
 	mux.Handle(pat.Post("/:item/delete"), web.ControllerPostHandler(BaseEditHandler(p.HandleRemove), mainGetHandler, nil))
 }
@@ -94,7 +104,16 @@ func (p *Plugin) HandleTwitch(w http.ResponseWriter, r *http.Request) (web.Templ
 		return templateData, err
 	}
 
+	enabledCount := 0
+	for _, sub := range subs {
+		if sub.Enabled {
+			enabledCount++
+		}
+	}
+
 	templateData["TwitchSubs"] = subs
+	templateData["EnabledCount"] = enabledCount
+	templateData["MaxFeeds"] = GuildMaxFeeds
 	templateData["FreeLimit"] = GuildMaxEnabledFeeds
 	templateData["PremiumLimit"] = GuildMaxEnabledFeedsPremium
 
@@ -102,7 +121,8 @@ func (p *Plugin) HandleTwitch(w http.ResponseWriter, r *http.Request) (web.Templ
 	if err != nil {
 		announcement = &models.TwitchAnnouncement{
 			GuildID: activeGuild.ID,
-			Message: `{{if not .IsLive}} 
+			Message: `{{with .Mentions}}{{.}}{{end}}
+{{if not .IsLive}}
 {{.User}} went offline! Catch the VOD here:
 {{.VODUrl}}
 {{else}}
@@ -144,20 +164,117 @@ func (p *Plugin) HandleTwitchAnnouncement(w http.ResponseWriter, r *http.Request
 	return templateData, nil
 }
 
+func (p *Plugin) HandleTwitchAnnouncementTest(w http.ResponseWriter, r *http.Request) (web.TemplateData, error) {
+	ctx := r.Context()
+	activeGuild, templateData := web.GetBaseCPContextData(ctx)
+
+	if !premium.ContextPremium(ctx) {
+		return templateData.AddAlerts(web.ErrorAlert("Custom announcements are premium only")), nil
+	}
+
+	form := ctx.Value(common.ContextKeyParsedForm).(*TwitchAnnouncementTestForm)
+	sub, err := models.FindTwitchChannelSubscriptionG(ctx, form.TestFeed)
+	if err != nil || sub.GuildID != discordgo.StrID(activeGuild.ID) {
+		return templateData.AddAlerts(web.ErrorAlert("Pick one of your feeds to test with")), nil
+	}
+
+	channelID, _ := strconv.ParseInt(sub.ChannelID, 10, 64)
+	if msg, err := templates.TestChannelError(activeGuild, channelID); err != nil || msg != "" {
+		return templateData.AddAlerts(web.ErrorAlert(msg)), err
+	}
+	if ok, err := templates.ClaimTestSlot(activeGuild.ID, "twitch"); err != nil || !ok {
+		return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("You can send a test every %d seconds, try again in a moment", templates.TestCooldownSeconds))), err
+	}
+
+	if err := p.RefreshAccessToken(); err != nil {
+		logger.WithError(err).Error("Failed refreshing twitch token")
+		return templateData.AddAlerts(web.ErrorAlert("Couldn't reach Twitch, try again")), nil
+	}
+
+	stream, err := p.testStream(sub)
+	if err != nil {
+		logger.WithError(err).WithField("twitch_user", sub.TwitchUserID).Error("Failed fetching stream for an announcement test")
+		return templateData.AddAlerts(web.ErrorAlert("Couldn't get the channel from Twitch, try again")), nil
+	}
+
+	vodUrl := ""
+	if form.TestOffline {
+		vodUrl = p.recentVODUrl(sub.TwitchUserID, 30*24*time.Hour)
+		if vodUrl == "" {
+			vodUrl = "https://www.twitch.tv/" + sub.TwitchUsername + "/videos"
+		}
+	}
+
+	err = pubsub.Publish("custom_twitch_announcement", activeGuild.ID, CustomTwitchAnnouncement{
+		GuildID:      activeGuild.ID,
+		Subscription: *sub,
+		Stream:       stream,
+		IsLive:       !form.TestOffline,
+		VODUrl:       vodUrl,
+		IsTest:       true,
+		Message:      form.Message,
+	})
+	if err != nil {
+		return templateData.AddAlerts(web.ErrorAlert("Failed sending the test, try again")), err
+	}
+
+	return templateData.AddAlerts(web.SucessAlert(templates.TestSentMessage(activeGuild, channelID))), nil
+}
+
+// testStream returns the user's current stream, or one made from their channel details when they're offline
+func (p *Plugin) testStream(sub *models.TwitchChannelSubscription) (helix.Stream, error) {
+	streams, err := p.HelixClient.GetStreams(&helix.StreamsParams{UserIDs: []string{sub.TwitchUserID}})
+	if err != nil {
+		return helix.Stream{}, err
+	}
+	if len(streams.Data.Streams) > 0 {
+		return streams.Data.Streams[0], nil
+	}
+
+	stream := helix.Stream{UserID: sub.TwitchUserID, UserLogin: sub.TwitchUsername, UserName: sub.TwitchUsername}
+	channels, err := p.HelixClient.GetChannelInformation(&helix.GetChannelInformationParams{BroadcasterIDs: []string{sub.TwitchUserID}})
+	if err != nil {
+		return helix.Stream{}, err
+	}
+	if len(channels.Data.Channels) > 0 {
+		channel := channels.Data.Channels[0]
+		stream.UserName = channel.BroadcasterName
+		stream.Title = channel.Title
+		stream.GameName = channel.GameName
+	}
+	return stream, nil
+}
+
+func enabledLimitMessage(ctx context.Context) string {
+	if premium.ContextPremium(ctx) {
+		return fmt.Sprintf("Max %d enabled twitch feeds allowed", GuildMaxEnabledFeedsPremium)
+	}
+	return fmt.Sprintf("Max %d enabled twitch feeds allowed (%d for premium servers)", GuildMaxEnabledFeeds, GuildMaxEnabledFeedsPremium)
+}
+
 func (p *Plugin) HandleNew(w http.ResponseWriter, r *http.Request) (web.TemplateData, error) {
 	ctx := r.Context()
 	activeGuild, templateData := web.GetBaseCPContextData(ctx)
 
-	// Check limits
-	maxFeeds := MaxFeedsForContext(ctx)
-
-	count, err := models.TwitchChannelSubscriptions(models.TwitchChannelSubscriptionWhere.GuildID.EQ(discordgo.StrID(activeGuild.ID))).CountG(ctx)
+	totalCount, err := models.TwitchChannelSubscriptions(models.TwitchChannelSubscriptionWhere.GuildID.EQ(discordgo.StrID(activeGuild.ID))).CountG(ctx)
 	if err != nil {
 		return templateData, err
 	}
 
-	if int(count) >= maxFeeds {
-		return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Max %d feeds allowed (upgrade to premium for more)", maxFeeds))), nil
+	if int(totalCount) >= GuildMaxFeeds {
+		return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Max %d twitch feeds allowed, remove a feed to add another", GuildMaxFeeds))), nil
+	}
+
+	enabledCount, err := models.TwitchChannelSubscriptions(
+		models.TwitchChannelSubscriptionWhere.GuildID.EQ(discordgo.StrID(activeGuild.ID)),
+		models.TwitchChannelSubscriptionWhere.Enabled.EQ(true),
+	).CountG(ctx)
+	if err != nil {
+		return templateData, err
+	}
+
+	if int(enabledCount) >= MaxFeedsForContext(ctx) {
+		return templateData.AddAlerts(web.ErrorAlert(enabledLimitMessage(ctx))), nil
 	}
 
 	data := ctx.Value(common.ContextKeyParsedForm).(*TwitchFeedForm)
@@ -292,9 +409,8 @@ func (p *Plugin) HandleEdit(w http.ResponseWriter, r *http.Request) (web.Templat
 			return templateData, err
 		}
 
-		maxFeeds := MaxFeedsForContext(ctx)
-		if int(enabledCount) >= maxFeeds {
-			return templateData.AddAlerts(web.ErrorAlert(fmt.Sprintf("Max %d enabled feeds allowed (%d for premium servers)", GuildMaxEnabledFeeds, GuildMaxEnabledFeedsPremium))), nil
+		if int(enabledCount) >= MaxFeedsForContext(ctx) {
+			return templateData.AddAlerts(web.ErrorAlert(enabledLimitMessage(ctx))), nil
 		}
 	}
 

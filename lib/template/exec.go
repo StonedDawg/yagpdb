@@ -43,10 +43,9 @@ type state struct {
 	vars        []variable // push-down stack of variable values.
 	depth       int        // the height of the stack of executing templates.
 	tryDepth    int        // depth of try actions.
-	operations  int
 	returnValue reflect.Value
 
-	allocatedBytes int
+	usage *Usage
 
 	parent *state
 }
@@ -261,29 +260,42 @@ func (t *Template) Execute(wr io.Writer, data any) error {
 	return t.execute(wr, data)
 }
 
+// Usage holds the operations and bytes charged against MaxOps and MaxAllocBytes.
+type Usage struct {
+	Operations     int
+	AllocatedBytes int
+}
+
 // ExecuteCountingAlloc is Execute that also reports the bytes charged against MaxAllocBytes,
 // including when execution stopped with an error.
 func (t *Template) ExecuteCountingAlloc(wr io.Writer, data any) (allocatedBytes int, err error) {
-	return t.executeCountingAlloc(wr, data)
+	usage := &Usage{}
+	err = t.ExecuteWithUsage(wr, data, usage)
+	return usage.AllocatedBytes, err
+}
+
+// ExecuteWithUsage is Execute that charges usage, which may already hold the usage of other
+// executions, so several executions can share one MaxOps and MaxAllocBytes budget.
+func (t *Template) ExecuteWithUsage(wr io.Writer, data any, usage *Usage) error {
+	return t.executeWithUsage(wr, data, usage)
 }
 
 func (t *Template) execute(wr io.Writer, data any) error {
-	_, err := t.executeCountingAlloc(wr, data)
-	return err
+	return t.executeWithUsage(wr, data, &Usage{})
 }
 
-func (t *Template) executeCountingAlloc(wr io.Writer, data any) (allocatedBytes int, err error) {
+func (t *Template) executeWithUsage(wr io.Writer, data any, usage *Usage) (err error) {
 	defer errRecover(&err)
 	value, ok := data.(reflect.Value)
 	if !ok {
 		value = reflect.ValueOf(data)
 	}
 	state := &state{
-		tmpl: t,
-		wr:   wr,
-		vars: []variable{{"$", value}},
+		tmpl:  t,
+		wr:    wr,
+		vars:  []variable{{"$", value}},
+		usage: usage,
 	}
-	defer func() { allocatedBytes = state.allocatedBytes }()
 	if t.Tree == nil || t.Root == nil {
 		state.errorf("%q is an incomplete or empty template", t.Name())
 	}
@@ -568,7 +580,7 @@ func (s *state) walkRange(dot reflect.Value, r *parse.RangeNode) controlFlowSign
 	case reflect.Invalid:
 		break // An invalid value is likely a nil map, etc. and acts like an empty map.
 	default:
-		s.errorf("range can't iterate over %v", val)
+		s.errorf("range can't iterate over %s", val.Type())
 	}
 	if r.ElseList != nil {
 		return s.walk(dot, r.ElseList)
@@ -632,6 +644,9 @@ func (s *state) walkTemplate(dot reflect.Value, t *parse.TemplateNode) {
 	newState.tmpl = tmpl
 	newState.tmpl.maxOps = s.tmpl.maxOps
 	newState.tmpl.maxAllocBytes = s.tmpl.maxAllocBytes
+	newState.tmpl.printCheck = s.tmpl.printCheck
+	newState.tmpl.methodCheck = s.tmpl.methodCheck
+	newState.tmpl.methodCost = s.tmpl.methodCost
 	// No dynamic scoping: template invocations inherit no variables.
 	newState.vars = []variable{{"$", dot}}
 
@@ -801,7 +816,7 @@ func (s *state) evalFunction(dot reflect.Value, node *parse.IdentifierNode, cmd 
 	if !ok {
 		s.errorf("%q is not a defined function", name)
 	}
-	return s.evalCall(dot, function, cmd, name, args, final)
+	return s.evalCall(dot, function, zero, cmd, name, args, final)
 }
 
 // evalField evaluates an expression like (.Field) or (.Field arg1 arg2).
@@ -830,7 +845,12 @@ func (s *state) evalField(dot reflect.Value, fieldName string, node parse.Node, 
 		ptr = ptr.Addr()
 	}
 	if method := ptr.MethodByName(fieldName); method.IsValid() {
-		return s.evalCall(dot, method, node, fieldName, args, final)
+		if s.tmpl.methodCheck != nil {
+			if err := s.tmpl.methodCheck(ptr, fieldName); err != nil {
+				s.errorf("%s", err)
+			}
+		}
+		return s.evalCall(dot, method, ptr, node, fieldName, args, final)
 	}
 	hasArgs := len(args) > 1 || final != missingVal
 	// It's not a method; must be a field of a struct or an element of a map.
@@ -924,7 +944,7 @@ func putArgv(p *[]reflect.Value) {
 // evalCall executes a function or method call. If it's a method, fun already has the receiver bound, so
 // it looks just like a function call. The arg list, if non-nil, includes (in the manner of the shell), arg[0]
 // as the function itself.
-func (s *state) evalCall(dot, fun reflect.Value, node parse.Node, name string, args []parse.Node, final reflect.Value) reflect.Value {
+func (s *state) evalCall(dot, fun, receiver reflect.Value, node parse.Node, name string, args []parse.Node, final reflect.Value) reflect.Value {
 	s.incrOPs(10)
 
 	if args != nil {
@@ -994,6 +1014,10 @@ func (s *state) evalCall(dot, fun reflect.Value, node parse.Node, name string, a
 		return v
 	}
 
+	if receiver.IsValid() && s.tmpl.methodCost != nil {
+		s.incrOPs(s.tmpl.methodCost(receiver, name, argv))
+	}
+
 	v, panicked, err := safeCall(fun, argv)
 	if err == nil {
 		s.chargeAlloc(name, v, argv)
@@ -1053,6 +1077,9 @@ func (s *state) callExecTemplate(dot reflect.Value, node parse.Node, args []refl
 	newState.tmpl = tmpl
 	newState.tmpl.maxOps = s.tmpl.maxOps
 	newState.tmpl.maxAllocBytes = s.tmpl.maxAllocBytes
+	newState.tmpl.printCheck = s.tmpl.printCheck
+	newState.tmpl.methodCheck = s.tmpl.methodCheck
+	newState.tmpl.methodCost = s.tmpl.methodCost
 	newState.vars = []variable{{"$", newDot}}
 
 	if newState.walk(newDot, tmpl.Root) == controlFlowReturnValue {
@@ -1299,6 +1326,11 @@ func (s *state) printValue(n parse.Node, v reflect.Value) {
 	if !ok {
 		s.errorf("can't print %s of type %s", n, v.Type())
 	}
+	if s.tmpl.printCheck != nil {
+		if err := s.tmpl.printCheck(iface); err != nil {
+			s.errorf("%s", err)
+		}
+	}
 	_, err := fmt.Fprint(s.wr, iface)
 	if err != nil {
 		s.writeError(err)
@@ -1309,6 +1341,19 @@ func (s *state) printValue(n parse.Node, v reflect.Value) {
 var nonAllocatingFuncs = map[string]bool{
 	"index": true,
 	"Get":   true,
+}
+
+// These build a large slice out of a single argument, so their result is charged by its size. Other slice
+// results aren't, since appending in a loop would be charged the whole slice again on every iteration.
+var sliceAllocatingFuncs = map[string]bool{
+	"split":   true,
+	"toRune":  true,
+	"shuffle": true,
+}
+
+// These decode their JSON text argument into maps and slices, charged by estimateDecodedJSONSize.
+var decodingFuncs = map[string]bool{
+	"jsonToSdict": true,
 }
 
 func (s *state) chargeAlloc(name string, result reflect.Value, args []reflect.Value) {
@@ -1329,6 +1374,22 @@ func (s *state) chargeAlloc(name string, result reflect.Value, args []reflect.Va
 		}
 	case result.Kind() == reflect.Slice && result.Type().Elem().Kind() == reflect.Uint8:
 		size = result.Len()
+	case result.Kind() == reflect.Slice && sliceAllocatingFuncs[name]:
+		size = result.Len() * int(result.Type().Elem().Size())
+	}
+
+	if decodingFuncs[name] {
+		for _, arg := range args {
+			if arg.Kind() == reflect.Interface && !arg.IsNil() {
+				arg = arg.Elem()
+			}
+			switch {
+			case arg.Kind() == reflect.String:
+				size += estimateDecodedJSONSize(arg.String())
+			case arg.Kind() == reflect.Slice && arg.Type().Elem().Kind() == reflect.Uint8:
+				size += estimateDecodedJSONSize(string(arg.Bytes()))
+			}
+		}
 	}
 
 	if size > 0 {
@@ -1363,8 +1424,8 @@ func (s *state) incrAlloc(size int) {
 		return
 	}
 
-	s.allocatedBytes += size
-	if s.allocatedBytes > s.tmpl.maxAllocBytes {
+	s.usage.AllocatedBytes += size
+	if s.usage.AllocatedBytes > s.tmpl.maxAllocBytes {
 		s.errorf("exceeded max memory allocation (%dMB)", s.tmpl.maxAllocBytes>>20)
 	}
 }
@@ -1379,9 +1440,9 @@ func (s *state) incrOPs(num int) {
 		return
 	}
 
-	s.operations += num
-	if s.operations > s.tmpl.maxOps {
-		s.errorf("exceeded max operations (%d/%d)", s.operations, s.tmpl.maxOps)
+	s.usage.Operations += num
+	if s.usage.Operations > s.tmpl.maxOps {
+		s.errorf("exceeded max operations (%d/%d)", s.usage.Operations, s.tmpl.maxOps)
 	}
 }
 
